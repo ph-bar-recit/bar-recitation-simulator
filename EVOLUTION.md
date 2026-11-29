@@ -3,6 +3,25 @@
 This document chronicles the complete development history, architectural decisions, bug fixes, storage migrations, and feature milestones of the Philippine Bar Recitation Simulator suite.
 
 ---
+---
+## [2026-11-29] - Offline MCQ Backfill Engine
+
+### Feature: Zero-Millisecond Offline MCQ Generation
+
+**Implemented `ensureCardMcqs(card, deckPool)`** — A deterministic offline MCQ synthesizer that operates entirely on local benchmarks (Codal operative_rule_summary, FIR ruling, ALAC p1_direct_answer, Comparative synthesis). Exchanges 0ms latency for no external API dependencies.
+
+**Integration Points:**
+- `launchActiveCard` — Invokes `ensureCardMcqs` on card load; triggers IndexedDB update via `dbPut` if upgraded from `upgraded: true`
+- `executeDeckDeduplication` — Bulk processes all cards during polish pipeline, ensuring 100% coverage of legacy cards
+
+**Benchmark Extraction Priority:**
+> `benchmark_codal_breakdown.operative_rule_summary` → `benchmark_fir.ruling` → `benchmark_alac.p1_direct_answer` → `benchmark_comparative.comparative_synthesis`
+
+**Distractor Generation:** Uses other card benchmarks in the deck pool, with fallback to canonical distractors when fewer than 3 variants available. MCQ labels (a, b, c, d) assigned via shuffled options array.
+
+**Storage Strategy:** Upgraded cards persisted via IndexedDB `dbPut` in `launchActiveCard` flow, ensuring state survives browser restarts.
+
+---
 ## [Unreleased]
 
 ### Bug Fixes & Engine Corrections
