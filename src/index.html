@@ -3003,6 +3003,11 @@
       renderSourcesList();
       evaluateGatekeeperState();
 
+      function updateAuthUIState(isLoggedIn) {
+        const btn = document.getElementById('authToggleBtn');
+        if (btn) btn.textContent = isLoggedIn ? 'Disconnect Google Drive' : 'Connect Google Drive';
+      }
+
       // Check active Google OAuth session token
       const cachedToken = sessionStorage.getItem('bar_drive_access_token');
       const cachedEmail = sessionStorage.getItem('bar_drive_user_email');
