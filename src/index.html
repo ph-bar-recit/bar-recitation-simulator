@@ -2749,6 +2749,7 @@
       prefetchPromise: null,
       sessionTranscript: [],
       activeDeckCardsPool: [],
+      activeDeckId: null,
       activeDeckTitle: ''
     };
 
@@ -4745,20 +4746,95 @@ TASK:
 
       // Attach plausible Philippine Bar MCQs (0 ms, no AI) when AI omits them or for grounded/local cards.
 // Singleton per call: shuffles fixed bar distractors; correct always one of a-d.
+async function ensureCardMcqs(card, deckPool) {
+  if (card.mcq_choices && card.mcq_choices.a && card.mcq_choices.b && card.mcq_choices.c && card.mcq_choices.d && card.correct_choice) {
+    return { card, upgraded: false };
+  }
+
+  const benchmark = card.benchmark_codal_breakdown?.operative_rule_summary ||
+                    card.benchmark_fir?.ruling ||
+                    card.benchmark_alac?.p1_direct_answer ||
+                    card.benchmark_comparative?.comparative_synthesis;
+
+  if (!benchmark) return { card, upgraded: false };
+
+  const correctOption = benchmark
+    .replace(/a\./i, '')
+    .replace(/b\./i, '')
+    .replace(/c\./i, '')
+    .replace(/d\./i, '')
+    .trim()
+    .split('.')
+    .find(part => part.trim() !== '') || '';
+
+  const otherCards = deckPool.filter(c => c !== card);
+  const distractors = otherCards.slice(0, 3).map(c => {
+    const otherBenchmark = c.benchmark_codal_breakdown?.operative_rule_summary ||
+                          c.benchmark_fir?.ruling ||
+                          c.benchmark_alac?.p1_direct_answer ||
+                          c.benchmark_comparative?.comparative_synthesis;
+    return otherBenchmark
+      .replace(/a\./i, '')
+      .replace(/b\./i, '')
+      .replace(/c\./i, '')
+      .replace(/d\./i, '')
+      .trim()
+      .split('.')
+      .find(part => part.trim() !== '') || '';
+  });
+
+  const options = [correctOption, ...distractors];
+  const shuffled = [...options].sort(() => Math.random() - 0.5);
+
+  card.mcq_choices = {
+    a: shuffled[0],
+    b: shuffled[1],
+    c: shuffled[2],
+    d: shuffled[3]
+  };
+  card.correct_choice = ['a', 'b', 'c', 'd'][shuffled.indexOf(correctOption)];
+
+  return { card, upgraded: true };
+}
+
+async function ensureCardMcqs(card, deckPool = []) {
+  if (card.mcq_choices?.a && card.mcq_choices?.b && card.mcq_choices?.c && card.mcq_choices?.d && card.correct_choice) {
+    return { card, upgraded: false };
+  }
+  const b = card.benchmark_codal_breakdown?.operative_rule_summary || card.benchmark_codal_breakdown?.elements_requisites ||
+            card.benchmark_fir?.ruling || card.benchmark_fir?.ratio_doctrine ||
+            card.benchmark_alac?.p1_direct_answer || card.benchmark_comparative?.comparative_synthesis;
+  if (!b) return { card, upgraded: false };
+
+  const clean = (s) => s.replace(/^[a-d]\.\s*/i, '').split(/[.!?\n]/)[0].trim().slice(0, 200);
+  const correct = clean(b);
+  let distractors = (deckPool || []).filter(c => c !== card).map(c => {
+    const ob = c.benchmark_codal_breakdown?.operative_rule_summary || c.benchmark_fir?.ruling || c.benchmark_alac?.p1_direct_answer;
+    return ob ? clean(ob) : null;
+  }).filter(s => s && s !== correct);
+
+  while (distractors.length < 3) distractors.push("The legal provision is inapplicable under the present facts.");
+  distractors = distractors.slice(0, 3);
+
+  const opts = [correct, ...distractors].sort(() => Math.random() - 0.5);
+  const letters = ['a', 'b', 'c', 'd'];
+  card.mcq_choices = { a: opts[0], b: opts[1], c: opts[2], d: opts[3] };
+  card.correct_choice = letters[opts.indexOf(correct)];
+  return { card, upgraded: true };
+}
+
 function attachFallbackMcqs(parsed, callText) {
-  const defaultCorrect = ['b']; // statistical default: bar answers most often distribute near middle
+  const letters = ['a', 'b', 'c', 'd'];
+  const correctLetter = letters[Math.floor(Math.random() * 4)];
+  const mcqs = {};
   const canonicalDistractors = [
     "Only when the law expressly so provides.",
     "It depends on the stipulation of the parties.",
     "The ruling is discretionary upon the trial court.",
     "No remedy is available under the Rules of Court."
   ];
-  const correctIdx = Math.floor(Math.random() * 4);
-  const letters = ['a', 'b', 'c', 'd'];
-  const correctLetter = letters[correctIdx];
-  const mcqs = {};
   letters.forEach((c, i) => {
-    mcqs[c] = c === correctLetter ? (callText ? `Correct resolution per bar standard: ${callText.slice(0, 60)}...` : 'The operative rule applies as stated above.') : canonicalDistractors[i] || 'A plausible but incorrect bar distractor.';
+    mcqs[c] = c === correctLetter ? (callText ? `Correct resolution per bar standard: ${callText.slice(0, 60)}...` : 'The operative rule applies as stated above.') : canonicalDistractors[i];
   });
   if (parsed) { parsed.mcq_choices = mcqs; parsed.correct_choice = correctLetter; }
   return { choices: mcqs, correctChoice: correctLetter };
@@ -5098,9 +5174,24 @@ In benchmark_alac:
         };
 
         const cardKey = `${currentItem.topic || currentItem.case_title}::${currentItem.dimensionId || ''}`;
+
+        // MCQ BACKFILL
+        const backfillResult = await ensureCardMcqs(cardRecord, state.activeDeckCardsPool || state.activeAgenda);
+        if (backfillResult.upgraded && state.activeDeckId) {
+          const deck = await dbGet('decks', state.activeDeckId);
+          if (deck) {
+            const idx = deck.cards.findIndex(c => `${c.topic || c.case_title}::${c.dimensionId || ''}` === cardKey);
+            if (idx !== -1) {
+              deck.cards[idx] = backfillResult.card;
+              await dbSave('decks', deck);
+            }
+          }
+        }
+
         const existingIdx = state.activeDeckCardsPool.findIndex(c => `${c.topic || c.case_title}::${c.dimensionId || ''}` === cardKey);
-        if (existingIdx !== -1) state.activeDeckCardsPool[existingIdx] = cardRecord;
-        else state.activeDeckCardsPool.push(cardRecord);
+        if (existingIdx !== -1) state.activeDeckCardsPool[existingIdx] = backfillResult.card;
+        else state.activeDeckCardsPool.push(backfillResult.card);
+
 
         document.getElementById('questionContainer').innerText = state.currentQuestionText;
         document.getElementById('submitAnswerBtn').disabled = false;
@@ -5964,6 +6055,8 @@ function extractCardParagraphsForExport(c) {
       const deck = await dbGet('decks', deckId);
       if (!deck || !deck.cards || deck.cards.length === 0) return;
 
+      state.activeDeckId = deckId;
+
       // Filter out cards that are permanently suspended or temporarily buried for today
       const playableCards = deck.cards.filter(c => !c.isSuspended && !isCardBuriedToday(c));
       if (playableCards.length === 0) {
@@ -6366,6 +6459,11 @@ function extractCardParagraphsForExport(c) {
       if (!activePolishDeckId) return;
       const deck = await dbGet('decks', activePolishDeckId);
       if (!deck || !deck.cards) return;
+
+      // MCQ BACKFILL: 0ms polish pass
+      for (const card of deck.cards) {
+        await ensureCardMcqs(card, deck.cards);
+      }
 
       const initialCount = deck.cards.length;
       const sanitizedCards = deck.cards.map(sanitizeCardText);
