@@ -5279,6 +5279,11 @@ async function launchActiveCard(qIndex) {
         });
         const fbEl = document.getElementById('mcqFeedback');
         if (fbEl) fbEl.innerText = '';
+        const activeChoices = backfillResult?.card?.mcq_choices || state.currentBenchmarkPayload?.mcq_choices || currentItem?.mcq_choices || {};
+        ['A', 'B', 'C', 'D'].forEach(L => {
+          const lbl = document.getElementById('mcqLabel' + L);
+          if (lbl) lbl.innerText = activeChoices[L.toLowerCase()] || '';
+        });
         document.getElementById('submitAnswerBtn').disabled = false;
         document.getElementById('saveDeckHeaderBtn').classList.remove('hidden');
         updateWordCount();
