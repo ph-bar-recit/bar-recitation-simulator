@@ -5236,7 +5236,7 @@ async function launchActiveCard(qIndex) {
           pkg = await generateQuestionPackage(currentItem, qIndex, state.totalQuestions);
         }
 
-        state.currentQuestionText = sanitizeQuestionPrompt(pkg.question_text || currentItem.question_text || '');
+        state.currentQuestionText = stripMashedMarker(sanitizeQuestionPrompt(pkg.question_text || currentItem.question_text || ''));
         state.currentBenchmarkPayload = pkg;
 
         const cardRecord = {
@@ -5739,7 +5739,7 @@ TASK: Grade the student's recitation strictly on the specific dimension asked in
             const pkg = await generateQuestionPackage(item, cardNum, total);
             compiledCards.push({
               ...item,
-              question_text: pkg.question_text,
+              question_text: stripMashedMarker(pkg.question_text),
               benchmark_fir: pkg.benchmark_fir,
               isGrounded: true
             });
@@ -5929,6 +5929,13 @@ function extractCardParagraphsForExport(c) {
           .replace(/\n{3,}/g, '\n\n')
           .trim()
       );
+    }
+
+    function stripMashedMarker(text) {
+      return String(text || '')
+        .replace(/\n?\s*---\s*MASHED ADDITION\s*---\s*\n?/gi, '\n\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
     }
 
     function formatExceptionClause(rawExc) {
