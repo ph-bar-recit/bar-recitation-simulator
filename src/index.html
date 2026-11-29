@@ -5274,7 +5274,7 @@ async function launchActiveCard(qIndex) {
           const btn = document.getElementById('mcqBtn' + L);
           if (btn) {
             btn.disabled = false;
-            btn.className = 'flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition font-mono whitespace-normal';
+            btn.className = 'w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-left text-slate-200 hover:bg-slate-800 transition font-sans text-xs sm:text-sm leading-relaxed whitespace-normal break-words';
           }
         });
         const fbEl = document.getElementById('mcqFeedback');
@@ -11366,6 +11366,58 @@ async function saveCustomCard(addAnother = false) {
   // Global function exposure for external invocation
   window.ensureCardMcqs = ensureCardMcqs;
 })();
+
+// Authoritative Instant Cram MCQ handler (resets per card, never blocked by stale closure flags)
+window.selectMcqOption = function selectMcqOption(choice) {
+  if (state.mcqAnswered) return;
+  const activeCardObj =
+    state.currentBenchmarkPayload ||
+    state.activeCardItem ||
+    (Array.isArray(state.activeAgenda) ? state.activeAgenda[state.currentQuestionIndex - 1] : null);
+
+  if (!activeCardObj || !activeCardObj.correct_choice) {
+    console.warn('MCQ not ready on active card:', activeCardObj);
+    return;
+  }
+
+  state.mcqAnswered = true;
+  const picked = String(choice || '').toLowerCase();
+  const correct = String(activeCardObj.correct_choice || '').toLowerCase();
+  const isCorrect = picked === correct;
+
+  ['a', 'b', 'c', 'd'].forEach(letter => {
+    const btn = document.getElementById('mcqBtn' + letter.toUpperCase());
+    if (!btn) return;
+    btn.disabled = true;
+    const base = 'w-full rounded-lg px-4 py-3 text-left transition font-sans text-xs sm:text-sm leading-relaxed whitespace-normal break-words border ';
+    if (letter === correct) {
+      btn.className = base + 'bg-emerald-950/70 border-emerald-500 text-emerald-200 font-semibold';
+    } else if (letter === picked && !isCorrect) {
+      btn.className = base + 'bg-red-950/70 border-red-500 text-red-200';
+    } else {
+      btn.className = base + 'bg-slate-900/60 border-slate-800 text-slate-500';
+    }
+  });
+
+  const fbEl = document.getElementById('mcqFeedback');
+  if (fbEl) {
+    if (isCorrect) {
+      fbEl.className = 'mt-2 text-sm font-mono text-emerald-400 font-bold';
+      fbEl.innerText = '? Correct ? revealing benchmark.';
+    } else {
+      fbEl.className = 'mt-2 text-sm font-mono text-red-400 font-bold';
+      fbEl.innerText = '? Incorrect (Correct: ' + correct.toUpperCase() + ') ? revealing benchmark.';
+    }
+  }
+
+  setTimeout(() => {
+    if (typeof revealInstantCramCard === 'function') {
+      revealInstantCramCard();
+    }
+  }, 450);
+};
+selectMcqOption = window.selectMcqOption;
+
 </script>
 <!-- TEST_HARNESS_RUNTIME_PATCH_END -->
 </body>
