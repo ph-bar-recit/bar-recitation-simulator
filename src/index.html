@@ -5035,7 +5035,14 @@ In benchmark_alac:
     return inter / Math.min(a.size, b.size);
   };
 
-  const isMangled = (str) => /\b(?:Revi ed|exi tence|hi tory|tate|witne )\b/i.test(String(str || ''));
+  const isMangled = (str) => {
+    const s = String(str || '').trim();
+    if (!s || s.length < 35) return true;
+    if (/\b(?:Revi ed|exi tence|hi tory|tate|witne )\b/i.test(s)) return true;
+    if (/^(?:under\s+)?a\.m\.\s+no\.?\s*$/i.test(s)) return true;
+    if (/\b(?:e\.g\.|i\.e\.)\s*\([^)]*$/i.test(s)) return true;
+    return false;
+  };
   const existingVals = card.mcq_choices ? [card.mcq_choices.a, card.mcq_choices.b, card.mcq_choices.c, card.mcq_choices.d] : [];
   const hasDupeChoices = existingVals.length === 4 && (
     tokenSim(existingVals[0], existingVals[1]) > 0.65 ||
@@ -7080,7 +7087,13 @@ function extractCardParagraphsForExport(c) {
       const removedCount = initialCount - uniqueCleanedCards.length;
       deck.cards = uniqueCleanedCards;
 
-      await dbSave('decks', deck);
+      if (typeof window.ensureCardMcqs === 'function' && Array.isArray(deck.cards)) {
+      for (let i = 0; i < deck.cards.length; i++) {
+        const res = await window.ensureCardMcqs(deck.cards[i], deck.cards);
+        if (res && res.card) deck.cards[i] = res.card;
+      }
+    }
+    await dbSave('decks', deck);
       await stampSubjectModifiedTimestamp();
       await renderDeckListUI();
 
