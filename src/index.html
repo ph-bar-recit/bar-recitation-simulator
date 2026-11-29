@@ -5013,12 +5013,16 @@ In benchmark_alac:
     }
 
     const cleaned = String(raw)
+      .replace(/\*\*/g, '')
       .replace(/^[a-d][.)]\s*/i, '')
+      .replace(/\b(?:e\.g\.|i\.e\.)\s*\([^)]*$/i, '')
       .replace(/\s+/g, ' ')
       .trim();
-    if (!cleaned) return '';
+    if (!cleaned || cleaned.length < 35 || /^(?:under\s+)?a\.m\.\s+no\.?\s*$/i.test(cleaned)) return '';
     const sentences = cleaned.match(/[^.!?]+[.!?]+/g);
-    const pick = sentences ? sentences.slice(0, 2).join(' ').trim() : cleaned;
+    let pick = sentences ? sentences.slice(0, 2).join(' ').trim() : cleaned;
+    pick = pick.replace(/\b(?:e\.g\.|i\.e\.)\s*\([^)]*$/i, '').trim();
+    if (pick.length < 35) return '';
     return pick.length > 480 ? pick.slice(0, 477).trim() + '...' : pick;
   };
 
