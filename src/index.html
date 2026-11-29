@@ -6218,6 +6218,64 @@ function extractCardParagraphsForExport(c) {
       ].filter(sec => sec.items.length > 0);
     }
 
+    function buildStreamlinedAlacLines(card) {
+      const topicLabel = cleanExportText(card.baseTopic || card.topic || card.case_title || 'the governing rule');
+      const citationLabel = cleanExportText(card.rule_citation || card.legal_subject || currentSubjectName || 'Philippine Law');
+
+      let answerText = '';
+      let basisText = '';
+      let analysisText = '';
+      let conclusionText = '';
+
+      if (card.benchmark_alac) {
+        const a = card.benchmark_alac;
+        answerText = cleanExportText(a.p1_direct_answer || '') || `${topicLabel} is governed by ${citationLabel}.`;
+        basisText = cleanExportText(a.p2_legal_basis || '') || citationLabel;
+        const excClause = formatExceptionClause(a.exceptions || '');
+        const rawAnalysis = cleanExportText(a.p3_analysis || '') || `Applying ${citationLabel} to ${topicLabel} resolves the issue.`;
+        analysisText = `${rawAnalysis} ${excClause}`.trim();
+        conclusionText = cleanExportText(a.p4_conclusion || '') || `Therefore, ${answerText}`;
+      } else if (card.benchmark_codal_breakdown) {
+        const b = card.benchmark_codal_breakdown;
+        answerText = cleanExportText(b.operative_rule_summary || card.codal_provision_text || '') || `${topicLabel} is governed by ${citationLabel}.`;
+        const reqs = cleanExportText(b.elements_requisites || '');
+        basisText = reqs ? `${citationLabel}: ${reqs}` : citationLabel;
+        const ratio = cleanExportText(b.application_ratio || '');
+        const combinedExc = [cleanExportText(b.statutory_exceptions || ''), cleanExportText(b.jurisprudential_exceptions || '')].filter(Boolean).join(' ');
+        const excClause = formatExceptionClause(combinedExc);
+        analysisText = [ratio, excClause].filter(Boolean).join(' ').trim();
+        conclusionText = `Hence, ${answerText}`;
+      } else if (card.benchmark_fir) {
+        const f = card.benchmark_fir;
+        answerText = cleanExportText(f.ruling || f.ratio_doctrine || '') || `Resolved under ${citationLabel}.`;
+        basisText = cleanExportText(f.ratio_doctrine || '') || citationLabel;
+        const facts = cleanExportText(f.facts || '');
+        const issue = cleanExportText(f.issue || '');
+        const excClause = formatExceptionClause(f.exceptions || '');
+        const factNote = [facts, issue].filter(Boolean).join(' ');
+        analysisText = [factNote, excClause].filter(Boolean).join(' ').trim();
+        conclusionText = `Hence, ${answerText}`;
+      } else if (card.benchmark_comparative) {
+        const comp = card.benchmark_comparative;
+        answerText = cleanExportText(comp.comparative_synthesis || '') || `Harmonized under ${citationLabel}.`;
+        basisText = citationLabel;
+        const compBody = [cleanExportText(comp.case_a_summary || ''), cleanExportText(comp.case_b_summary || '')].filter(Boolean).join(' ');
+        const excClause = formatExceptionClause(comp.exceptions || '');
+        analysisText = [compBody, excClause].filter(Boolean).join(' ').trim();
+        conclusionText = `Hence, ${answerText}`;
+      } else {
+        const fallback = cleanExportText(card.answer || card.model_answer || card.explanation || '');
+        const excClause = formatExceptionClause(card.exceptions || '');
+        answerText = fallback || `${topicLabel} is governed by ${citationLabel}.`;
+        basisText = citationLabel;
+        analysisText = [fallback, excClause].filter(Boolean).join(' ').trim();
+        conclusionText = `Hence, ${answerText}`;
+      }
+
+      const rawCombined = [answerText, basisText, analysisText, conclusionText].filter(Boolean).join('\n');
+      return splitHangingItems(rawCombined);
+    }
+
     async function exportDeckAsMarkdownStudySheet(deckId) {
       const deck = await dbGet('decks', deckId);
       if (!deck || !deck.cards || deck.cards.length === 0) return;
@@ -6240,25 +6298,21 @@ function extractCardParagraphsForExport(c) {
         ['a', 'b', 'c', 'd'].forEach(letter => {
           md += `${letter}. ${cleanExportText(choices[letter] || '')}\n`;
         });
-        md += `\nAnswer: ${ansLetter}\n\n`;
+        md += `\nAnswer: **${ansLetter}**\n\n`;
 
-        const sections = buildCardAlacSections(card);
-        sections.forEach(sec => {
-          md += `${sec.label}\n`;
-          sec.items.forEach(it => {
-            if (it.kind === 'num') {
-              md += `${it.num}. ${it.body}\n`;
-            } else if (it.kind === 'alpha') {
-              md += `    ${it.letter}. ${it.body}\n`;
-            } else if (it.kind === 'roman') {
-              md += `        ${it.num}. ${it.body}\n`;
-            } else {
-              md += `${it.body}\n`;
-            }
-          });
-          md += `\n`;
+        const lines = buildStreamlinedAlacLines(card);
+        lines.forEach(it => {
+          if (it.kind === 'num') {
+            md += `${it.num}. ${it.body}\n`;
+          } else if (it.kind === 'alpha') {
+            md += `    ${it.letter}. ${it.body}\n`;
+          } else if (it.kind === 'roman') {
+            md += `        ${it.num}. ${it.body}\n`;
+          } else {
+            md += `${it.body}\n`;
+          }
         });
-        md += `\n`;
+        md += `\n\n`;
       }
 
       const fileName = `${deck.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_ALAC_StudySheet.md`;
@@ -6270,6 +6324,13 @@ function extractCardParagraphsForExport(c) {
         '.md'
       );
     }
+
+    function buildAnswerKeyParagraphXml(ansLetter) {
+      const rPrNormal = '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
+      const rPrBold = '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
+      return `<w:p><w:pPr><w:spacing w:before="80" w:after="120" w:line="276" w:lineRule="auto"/></w:pPr><w:r>${rPrNormal}<w:t xml:space="preserve">Answer: </w:t></w:r><w:r>${rPrBold}<w:t>${xmlEscape(ansLetter)}</w:t></w:r></w:p>`;
+    }
+
     function xmlEscape(str) {
       return String(str || '')
         .replace(/&/g, '&amp;')
