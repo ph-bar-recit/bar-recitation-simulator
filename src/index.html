@@ -5917,165 +5917,375 @@ function extractCardParagraphsForExport(c) {
       return paras.filter(Boolean);
     }
 
-    function cleanExportText(rawText) {
-      return sanitizeQuestionPrompt(
-        String(rawText || '')
-          .replace(/\*\*/g, '')
-          .replace(/---\s*MASHED ADDITION\s*---/gi, ' ')
-          .replace(/\ba\.\s*M\.\s*No\./gi, 'A.M. No.')
-          .replace(/\s+\n+\s*\.\s*(?=\n|$)/g, '')
-          .replace(/^[\s.]+(?=\n|$)/gm, '')
-          .replace(/[ \t]+/g, ' ')
-          .replace(/\n{3,}/g, '\n\n')
-          .trim()
-      );
+    function xmlEscape(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+    }
+
+    function buildDocxParagraphXml(text, opts = {}) {
+      const bold = Boolean(opts.bold);
+      const leftTwips = opts.leftTwips || 0;
+      const hangingTwips = opts.hangingTwips || 0;
+      const spaceAfterTwips = opts.spaceAfterTwips !== undefined ? opts.spaceAfterTwips : 120;
+      const spaceBeforeTwips = opts.spaceBeforeTwips || 0;
+
+      const indXml = (leftTwips || hangingTwips)
+        ? `<w:ind${leftTwips ? ` w:left="${leftTwips}"` : ''}${hangingTwips ? ` w:hanging="${hangingTwips}"` : ''}/>`
+        : '';
+
+      const pPrXml = `<w:pPr><w:spacing w:before="${spaceBeforeTwips}" w:after="${spaceAfterTwips}" w:line="276" w:lineRule="auto"/>${indXml}</w:pPr>`;
+      const rPrXml = bold
+        ? '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>'
+        : '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
+
+      return `<w:p>${pPrXml}<w:r>${rPrXml}<w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>`;
+    }
+
+    function computeCrc32(bytes) {
+      let crc = 0xFFFFFFFF;
+      for (let i = 0; i < bytes.length; i++) {
+        crc ^= bytes[i];
+        for (let bit = 0; bit < 8; bit++) {
+          crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
+        }
+      }
+      return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    async function deflateRawBytes(bytes) {
+      if (typeof CompressionStream !== 'undefined') {
+        const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+        const buf = await new Response(stream).arrayBuffer();
+        return new Uint8Array(buf);
+      }
+      return bytes;
+    }
+
+    async function createDocxBlobFromParagraphs(paragraphsXml) {
+      const encoder = new TextEncoder();
+
+      const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+
+      const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+      const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${paragraphsXml.join('\n    ')}
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1152" w:right="1152" w:bottom="1152" w:left="1152"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+
+      const entries = [
+        { name: '[Content_Types].xml', data: encoder.encode(contentTypesXml) },
+        { name: '_rels/.rels', data: encoder.encode(relsXml) },
+        { name: 'word/document.xml', data: encoder.encode(documentXml) }
+      ];
+
+      const useDeflate = typeof CompressionStream !== 'undefined';
+      const localParts = [];
+      const centralParts = [];
+      let offset = 0;
+
+      for (const entry of entries) {
+        const nameBytes = encoder.encode(entry.name);
+        const crc = computeCrc32(entry.data);
+        const compressed = useDeflate ? await deflateRawBytes(entry.data) : entry.data;
+        const method = useDeflate ? 8 : 0;
+
+        const localHeader = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(localHeader.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x0800, true); // UTF-8 flag
+        lv.setUint16(8, method, true);
+        lv.setUint16(10, 0, true);
+        lv.setUint16(12, 0, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, compressed.length, true);
+        lv.setUint32(22, entry.data.length, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lv.setUint16(28, 0, true);
+        localHeader.set(nameBytes, 30);
+
+        localParts.push(localHeader, compressed);
+
+        const cdHeader = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(cdHeader.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true);
+        cv.setUint16(10, method, true);
+        cv.setUint16(12, 0, true);
+        cv.setUint16(14, 0, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, compressed.length, true);
+        cv.setUint32(24, entry.data.length, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint16(30, 0, true);
+        cv.setUint16(32, 0, true);
+        cv.setUint16(34, 0, true);
+        cv.setUint16(36, 0, true);
+        cv.setUint32(38, 0, true);
+        cv.setUint32(42, offset, true);
+        cdHeader.set(nameBytes, 46);
+
+        centralParts.push(cdHeader);
+        offset += localHeader.length + compressed.length;
+      }
+
+      const centralSize = centralParts.reduce((sum, p) => sum + p.length, 0);
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(4, 0, true);
+      ev.setUint16(6, 0, true);
+      ev.setUint16(8, entries.length, true);
+      ev.setUint16(10, entries.length, true);
+      ev.setUint32(12, centralSize, true);
+      ev.setUint32(16, offset, true);
+      ev.setUint16(20, 0, true);
+
+      return new Blob([...localParts, ...centralParts, eocd], {
+        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      });
+    }
+
+    async function saveDocxBlob(blob, defaultFilename) {
+      if (window.__TAURI__?.dialog && window.__TAURI__?.fs) {
+        try {
+          const filePath = await window.__TAURI__.dialog.save({
+            defaultPath: defaultFilename,
+            filters: [{ name: 'Word Document (.docx)', extensions: ['docx'] }]
+          });
+          if (filePath) {
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            await window.__TAURI__.fs.writeBinaryFile(filePath, bytes);
+            return true;
+          }
+          return false;
+        } catch (err) {
+          console.warn('Tauri binary save fallback:', err);
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = defaultFilename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
+    }
+
+    function xmlEscape(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+    }
+
+    function buildDocxParagraphXml(text, opts = {}) {
+      const bold = Boolean(opts.bold);
+      const leftTwips = opts.leftTwips || 0;
+      const hangingTwips = opts.hangingTwips || 0;
+      const spaceAfterTwips = opts.spaceAfterTwips !== undefined ? opts.spaceAfterTwips : 120;
+      const spaceBeforeTwips = opts.spaceBeforeTwips || 0;
+
+      const indXml = (leftTwips || hangingTwips)
+        ? `<w:ind${leftTwips ? ` w:left="${leftTwips}"` : ''}${hangingTwips ? ` w:hanging="${hangingTwips}"` : ''}/>`
+        : '';
+
+      const pPrXml = `<w:pPr><w:spacing w:before="${spaceBeforeTwips}" w:after="${spaceAfterTwips}" w:line="276" w:lineRule="auto"/>${indXml}</w:pPr>`;
+      const rPrXml = bold
+        ? '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>'
+        : '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
+
+      return `<w:p>${pPrXml}<w:r>${rPrXml}<w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>`;
+    }
+
+    function computeCrc32(bytes) {
+      let crc = 0xFFFFFFFF;
+      for (let i = 0; i < bytes.length; i++) {
+        crc ^= bytes[i];
+        for (let bit = 0; bit < 8; bit++) {
+          crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
+        }
+      }
+      return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    async function deflateRawBytes(bytes) {
+      if (typeof CompressionStream !== 'undefined') {
+        const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+        const buf = await new Response(stream).arrayBuffer();
+        return new Uint8Array(buf);
+      }
+      return bytes;
+    }
+
+    async function createDocxBlobFromParagraphs(paragraphsXml) {
+      const encoder = new TextEncoder();
+
+      const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+
+      const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+      const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${paragraphsXml.join('\n    ')}
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1152" w:right="1152" w:bottom="1152" w:left="1152"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+
+      const entries = [
+        { name: '[Content_Types].xml', data: encoder.encode(contentTypesXml) },
+        { name: '_rels/.rels', data: encoder.encode(relsXml) },
+        { name: 'word/document.xml', data: encoder.encode(documentXml) }
+      ];
+
+      const useDeflate = typeof CompressionStream !== 'undefined';
+      const localParts = [];
+      const centralParts = [];
+      let offset = 0;
+
+      for (const entry of entries) {
+        const nameBytes = encoder.encode(entry.name);
+        const crc = computeCrc32(entry.data);
+        const compressed = useDeflate ? await deflateRawBytes(entry.data) : entry.data;
+        const method = useDeflate ? 8 : 0;
+
+        const localHeader = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(localHeader.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(6, 0x0800, true); // UTF-8 flag
+        lv.setUint16(8, method, true);
+        lv.setUint16(10, 0, true);
+        lv.setUint16(12, 0, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, compressed.length, true);
+        lv.setUint32(22, entry.data.length, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lv.setUint16(28, 0, true);
+        localHeader.set(nameBytes, 30);
+
+        localParts.push(localHeader, compressed);
+
+        const cdHeader = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(cdHeader.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(8, 0x0800, true);
+        cv.setUint16(10, method, true);
+        cv.setUint16(12, 0, true);
+        cv.setUint16(14, 0, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, compressed.length, true);
+        cv.setUint32(24, entry.data.length, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint16(30, 0, true);
+        cv.setUint16(32, 0, true);
+        cv.setUint16(34, 0, true);
+        cv.setUint16(36, 0, true);
+        cv.setUint32(38, 0, true);
+        cv.setUint32(42, offset, true);
+        cdHeader.set(nameBytes, 46);
+
+        centralParts.push(cdHeader);
+        offset += localHeader.length + compressed.length;
+      }
+
+      const centralSize = centralParts.reduce((sum, p) => sum + p.length, 0);
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(4, 0, true);
+      ev.setUint16(6, 0, true);
+      ev.setUint16(8, entries.length, true);
+      ev.setUint16(10, entries.length, true);
+      ev.setUint32(12, centralSize, true);
+      ev.setUint32(16, offset, true);
+      ev.setUint16(20, 0, true);
+
+      return new Blob([...localParts, ...centralParts, eocd], {
+        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      });
+    }
+
+    async function saveDocxBlob(blob, defaultFilename) {
+      if (window.__TAURI__?.dialog && window.__TAURI__?.fs) {
+        try {
+          const filePath = await window.__TAURI__.dialog.save({
+            defaultPath: defaultFilename,
+            filters: [{ name: 'Word Document (.docx)', extensions: ['docx'] }]
+          });
+          if (filePath) {
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            await window.__TAURI__.fs.writeBinaryFile(filePath, bytes);
+            return true;
+          }
+          return false;
+        } catch (err) {
+          console.warn('Tauri binary save fallback:', err);
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = defaultFilename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
     }
 
     function stripMashedMarker(text) {
       return String(text || '')
-        .replace(/\n?\s*---\s*MASHED ADDITION\s*---\s*\n?/gi, '\n\n')
+        .replace(/\n?\s*---\s*MASHED ADDITION\s*---[\s\S]*$/i, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
     }
 
-    function formatExceptionClause(rawExc) {
-      const cleaned = cleanExportText(rawExc)
-        .replace(/^(?:express\s+)?(?:statutory\s+(?:and\s+jurisprudential\s+)?exceptions(?:\s*(?:&|and)\s*provisos)?|jurisprudential\s+exceptions(?:\s*(?:&|and)\s*qualifications)?|exceptions?)\s*[:.-]?\s*/i, '')
-        .trim();
-
-      if (!cleaned || /^(?:none|n\/a|not applicable|no known exceptions?)[.]?$/i.test(cleaned)) {
-        return 'There are no known exceptions.';
-      }
-      if (/^the exceptions are\b/i.test(cleaned)) {
-        return /[.!?]$/.test(cleaned) ? cleaned : cleaned + '.';
-      }
-      const normalizedBody = cleaned
-        .replace(/\b1\.\s*/g, '(1) ')
-        .replace(/\b2\.\s*/g, '(2) ')
-        .replace(/\b3\.\s*/g, '(3) ')
-        .replace(/\b4\.\s*/g, '(4) ')
-        .replace(/\b5\.\s*/g, '(5) ')
-        .replace(/\n+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const bodyWithPeriod = /[.!?]$/.test(normalizedBody) ? normalizedBody : normalizedBody + '.';
-      return 'The exceptions are ' + bodyWithPeriod;
-    }
-
-    function splitHangingItems(rawText) {
-      const cleaned = cleanExportText(rawText);
-      if (!cleaned) return [];
-      const normalized = cleaned
-        .replace(/\s+(?=\(\d+\)\s+|\d+\.\s+)/g, '\n')
-        .replace(/\s+(?=\([a-h]\)\s+|[a-h]\.\s+)/gi, '\n')
-        .replace(/\s+(?=\((?:i|ii|iii|iv|v|vi)\)\s+)/gi, '\n')
-        .replace(/\n{2,}/g, '\n')
-        .trim();
-
-      return normalized.split('\n').map(line => {
-        const t = line.trim();
-        if (!t || t === '.') return null;
-        if (/^(?:\((\d+)\)|(\d+)\.)\s*(.+)$/.test(t)) {
-          const m = t.match(/^(?:\((\d+)\)|(\d+)\.)\s*(.+)$/);
-          return { kind: 'num', num: m[1] || m[2], body: m[3].trim() };
-        }
-        if (/^(?:\(([a-h])\)|([a-h])\.)\s*(.+)$/i.test(t)) {
-          const m = t.match(/^(?:\(([a-h])\)|([a-h])\.)\s*(.+)$/i);
-          return { kind: 'alpha', letter: (m[1] || m[2]).toLowerCase(), body: m[3].trim() };
-        }
-        if (/^\(((?:i|ii|iii|iv|v|vi))\)\s*(.+)$/i.test(t)) {
-          const m = t.match(/^\(((?:i|ii|iii|iv|v|vi))\)\s*(.+)$/i);
-          return { kind: 'roman', num: m[1].toLowerCase(), body: m[2].trim() };
-        }
-        return { kind: 'para', body: t };
-      }).filter(Boolean);
-    }
-
-    function buildCardAlacSections(card) {
-      const topicLabel = cleanExportText(card.baseTopic || card.topic || card.case_title || 'the governing rule');
-      const citationLabel = cleanExportText(card.rule_citation || card.legal_subject || currentSubjectName || 'Philippine Law');
-
-      let answerText = '';
-      let legalBasisText = '';
-      let analysisText = '';
-      let conclusionText = '';
-
-      if (card.benchmark_alac) {
-        const a = card.benchmark_alac;
-        answerText = cleanExportText(a.p1_direct_answer || '') || `${topicLabel} is governed by ${citationLabel}.`;
-        legalBasisText = cleanExportText(a.p2_legal_basis || '') || `${citationLabel} governs ${topicLabel}.`;
-        const excClause = formatExceptionClause(a.exceptions || '');
-        const rawAnalysis = cleanExportText(a.p3_analysis || '') || `Applying ${citationLabel} to ${topicLabel} resolves the issue.`;
-        analysisText = `${rawAnalysis}\n${excClause}`;
-        conclusionText = cleanExportText(a.p4_conclusion || '') || `${topicLabel} is resolved under ${citationLabel} in accordance with the foregoing analysis.`;
-      } else if (card.benchmark_codal_breakdown) {
-        const b = card.benchmark_codal_breakdown;
-        const ruleSummary = cleanExportText(b.operative_rule_summary || card.codal_provision_text || '');
-        const reqs = cleanExportText(b.elements_requisites || '');
-        const ratio = cleanExportText(b.application_ratio || '');
-        const combinedExc = [cleanExportText(b.statutory_exceptions || ''), cleanExportText(b.jurisprudential_exceptions || '')].filter(Boolean).join(' ');
-        const excClause = formatExceptionClause(combinedExc);
-
-        answerText = ruleSummary || `${topicLabel} is governed by ${citationLabel}.`;
-        legalBasisText = reqs
-          ? `${citationLabel} governs ${topicLabel} and sets forth the following requisites: ${reqs}`
-          : `${citationLabel} governs ${topicLabel}.`;
-
-        const coreAnalysis = ratio || `Evaluating the elements and requirements under ${citationLabel} determines whether ${topicLabel} applies.`;
-        analysisText = `${coreAnalysis}\n${excClause}`;
-        conclusionText = `Accordingly, ${topicLabel} is determined under ${citationLabel} based on the foregoing elements and exceptions.`;
-      } else if (card.benchmark_fir) {
-        const f = card.benchmark_fir;
-        const ruling = cleanExportText(f.ruling || '');
-        const doctrine = cleanExportText(f.ratio_doctrine || '');
-        const facts = cleanExportText(f.facts || '');
-        const issue = cleanExportText(f.issue || '');
-        const excClause = formatExceptionClause(f.exceptions || '');
-
-        answerText = ruling || doctrine || `In ${topicLabel}, the Court resolved the issue under ${citationLabel}.`;
-        legalBasisText = doctrine
-          ? `${citationLabel} establishes the controlling doctrine for ${topicLabel}: ${doctrine}`
-          : `${citationLabel} governs ${topicLabel}.`;
-
-        const factIssueLine = facts && issue
-          ? `Considering the facts (${facts}) and the issue (${issue}), the governing rule is applied to the controversy.`
-          : (facts ? `Applying the governing doctrine to the facts (${facts}) resolves the issue.` : `Applying ${citationLabel} resolves the issue.`);
-        analysisText = `${factIssueLine}\n${excClause}`;
-        conclusionText = `Accordingly, the resolution of ${topicLabel} under ${citationLabel} follows the controlling doctrine stated above.`;
-      } else if (card.benchmark_comparative) {
-        const comp = card.benchmark_comparative;
-        const synth = cleanExportText(comp.comparative_synthesis || '');
-        const caseA = cleanExportText(comp.case_a_summary || '');
-        const caseB = cleanExportText(comp.case_b_summary || '');
-        const excClause = formatExceptionClause(comp.exceptions || '');
-
-        answerText = synth || `The companion authorities on ${topicLabel} are harmonized under ${citationLabel}.`;
-        legalBasisText = `${citationLabel} governs the comparative resolution of ${topicLabel}.`;
-        const compSummary = [caseA, caseB].filter(Boolean).join(' ');
-        analysisText = [compSummary, excClause].filter(Boolean).join('\n');
-        conclusionText = `Accordingly, the comparison of ${topicLabel} under ${citationLabel} turns on the distinction established above.`;
-      } else {
-        const fallback = cleanExportText(card.answer || card.model_answer || card.explanation || '');
-        const excClause = formatExceptionClause(card.exceptions || '');
-        answerText = fallback || `${topicLabel} is governed by ${citationLabel}.`;
-        legalBasisText = `${citationLabel} governs ${topicLabel}.`;
-        analysisText = `${fallback || topicLabel}\n${excClause}`;
-        conclusionText = `Accordingly, ${topicLabel} is governed by ${citationLabel}.`;
-      }
-
-      return [
-        { label: 'Answer', items: splitHangingItems(answerText) },
-        { label: 'Legal Basis', items: splitHangingItems(legalBasisText) },
-        { label: 'Analysis', items: splitHangingItems(analysisText) },
-        { label: 'Conclusion', items: splitHangingItems(conclusionText) }
-      ].filter(sec => sec.items.length > 0);
-    }
-
     function cleanExportText(rawText) {
       return sanitizeQuestionPrompt(
-        String(rawText || '')
+        stripMashedMarker(rawText)
           .replace(/\*\*/g, '')
-          .replace(/---\s*MASHED ADDITION\s*---/gi, ' ')
           .replace(/\ba\.\s*M\.\s*No\./gi, 'A.M. No.')
           .replace(/\s+\n+\s*\.\s*(?=\n|$)/g, '')
           .replace(/^[\s.]+(?=\n|$)/gm, '')
@@ -6096,16 +6306,7 @@ function extractCardParagraphsForExport(c) {
       if (/^the exceptions are\b/i.test(cleaned)) {
         return /[.!?]$/.test(cleaned) ? cleaned : cleaned + '.';
       }
-      const normalizedBody = cleaned
-        .replace(/\b1\.\s*/g, '(1) ')
-        .replace(/\b2\.\s*/g, '(2) ')
-        .replace(/\b3\.\s*/g, '(3) ')
-        .replace(/\b4\.\s*/g, '(4) ')
-        .replace(/\b5\.\s*/g, '(5) ')
-        .replace(/\n+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      const bodyWithPeriod = /[.!?]$/.test(normalizedBody) ? normalizedBody : normalizedBody + '.';
+      const bodyWithPeriod = /[.!?]$/.test(cleaned) ? cleaned : cleaned + '.';
       return 'The exceptions are ' + bodyWithPeriod;
     }
 
@@ -6136,86 +6337,6 @@ function extractCardParagraphsForExport(c) {
         }
         return { kind: 'para', body: t };
       }).filter(Boolean);
-    }
-
-    function buildCardAlacSections(card) {
-      const topicLabel = cleanExportText(card.baseTopic || card.topic || card.case_title || 'the governing rule');
-      const citationLabel = cleanExportText(card.rule_citation || card.legal_subject || currentSubjectName || 'Philippine Law');
-
-      let answerText = '';
-      let legalBasisText = '';
-      let analysisText = '';
-      let conclusionText = '';
-
-      if (card.benchmark_alac) {
-        const a = card.benchmark_alac;
-        answerText = cleanExportText(a.p1_direct_answer || '') || `${topicLabel} is governed by ${citationLabel}.`;
-        legalBasisText = cleanExportText(a.p2_legal_basis || '') || `${citationLabel} governs ${topicLabel}.`;
-        const excClause = formatExceptionClause(a.exceptions || '');
-        const rawAnalysis = cleanExportText(a.p3_analysis || '') || `Applying ${citationLabel} to ${topicLabel} resolves the issue.`;
-        analysisText = `${rawAnalysis}\n${excClause}`;
-        conclusionText = cleanExportText(a.p4_conclusion || '') || `${topicLabel} is resolved under ${citationLabel} in accordance with the foregoing analysis.`;
-      } else if (card.benchmark_codal_breakdown) {
-        const b = card.benchmark_codal_breakdown;
-        const ruleSummary = cleanExportText(b.operative_rule_summary || card.codal_provision_text || '');
-        const reqs = cleanExportText(b.elements_requisites || '');
-        const ratio = cleanExportText(b.application_ratio || '');
-        const combinedExc = [cleanExportText(b.statutory_exceptions || ''), cleanExportText(b.jurisprudential_exceptions || '')].filter(Boolean).join(' ');
-        const excClause = formatExceptionClause(combinedExc);
-
-        answerText = ruleSummary || `${topicLabel} is governed by ${citationLabel}.`;
-        legalBasisText = reqs
-          ? `${citationLabel} governs ${topicLabel} and sets forth the following requisites: ${reqs}`
-          : `${citationLabel} governs ${topicLabel}.`;
-
-        const coreAnalysis = ratio || `Evaluating the elements and requirements under ${citationLabel} determines whether ${topicLabel} applies.`;
-        analysisText = `${coreAnalysis}\n${excClause}`;
-        conclusionText = `Accordingly, ${topicLabel} is determined under ${citationLabel} based on the foregoing elements and exceptions.`;
-      } else if (card.benchmark_fir) {
-        const f = card.benchmark_fir;
-        const ruling = cleanExportText(f.ruling || '');
-        const doctrine = cleanExportText(f.ratio_doctrine || '');
-        const facts = cleanExportText(f.facts || '');
-        const issue = cleanExportText(f.issue || '');
-        const excClause = formatExceptionClause(f.exceptions || '');
-
-        answerText = ruling || doctrine || `In ${topicLabel}, the Court resolved the issue under ${citationLabel}.`;
-        legalBasisText = doctrine
-          ? `${citationLabel} establishes the controlling doctrine for ${topicLabel}: ${doctrine}`
-          : `${citationLabel} governs ${topicLabel}.`;
-
-        const factIssueLine = facts && issue
-          ? `Considering the facts (${facts}) and the issue (${issue}), the governing rule is applied to the controversy.`
-          : (facts ? `Applying the governing doctrine to the facts (${facts}) resolves the issue.` : `Applying ${citationLabel} resolves the issue.`);
-        analysisText = `${factIssueLine}\n${excClause}`;
-        conclusionText = `Accordingly, the resolution of ${topicLabel} under ${citationLabel} follows the controlling doctrine stated above.`;
-      } else if (card.benchmark_comparative) {
-        const comp = card.benchmark_comparative;
-        const synth = cleanExportText(comp.comparative_synthesis || '');
-        const caseA = cleanExportText(comp.case_a_summary || '');
-        const caseB = cleanExportText(comp.case_b_summary || '');
-        const excClause = formatExceptionClause(comp.exceptions || '');
-
-        answerText = synth || `The companion authorities on ${topicLabel} are harmonized under ${citationLabel}.`;
-        legalBasisText = `${citationLabel} governs the comparative resolution of ${topicLabel}.`;
-        const compSummary = [caseA, caseB].filter(Boolean).join(' ');
-        analysisText = [compSummary, excClause].filter(Boolean).join('\n');
-        conclusionText = `Accordingly, the comparison of ${topicLabel} under ${citationLabel} turns on the distinction established above.`;
-      } else {
-        const fallback = cleanExportText(card.answer || card.model_answer || card.explanation || '');
-        const excClause = formatExceptionClause(card.exceptions || '');
-        answerText = fallback || `${topicLabel} is governed by ${citationLabel}.`;
-        legalBasisText = `${citationLabel} governs ${topicLabel}.`;
-        analysisText = `${fallback || topicLabel}\n${excClause}`;
-        conclusionText = `Accordingly, ${topicLabel} is governed by ${citationLabel}.`;
-      }
-
-      return [
-        { label: 'Answer', items: splitHangingItems(answerText) },
-        { label: 'Legal Basis', items: splitHangingItems(legalBasisText) },
-        { label: 'Analysis', items: splitHangingItems(analysisText) },
-        { label: 'Conclusion', items: splitHangingItems(conclusionText) }
-      ].filter(sec => sec.items.length > 0);
     }
 
     function buildStreamlinedAlacLines(card) {
@@ -6233,18 +6354,20 @@ function extractCardParagraphsForExport(c) {
         basisText = cleanExportText(a.p2_legal_basis || '') || citationLabel;
         const excClause = formatExceptionClause(a.exceptions || '');
         const rawAnalysis = cleanExportText(a.p3_analysis || '') || `Applying ${citationLabel} to ${topicLabel} resolves the issue.`;
-        analysisText = `${rawAnalysis} ${excClause}`.trim();
-        conclusionText = cleanExportText(a.p4_conclusion || '') || `Therefore, ${answerText}`;
+        analysisText = `${rawAnalysis}\n${excClause}`;
+        conclusionText = cleanExportText(a.p4_conclusion || '') || `Accordingly, ${answerText}`;
       } else if (card.benchmark_codal_breakdown) {
         const b = card.benchmark_codal_breakdown;
         answerText = cleanExportText(b.operative_rule_summary || card.codal_provision_text || '') || `${topicLabel} is governed by ${citationLabel}.`;
         const reqs = cleanExportText(b.elements_requisites || '');
-        basisText = reqs ? `${citationLabel}: ${reqs}` : citationLabel;
+        basisText = reqs
+          ? `${citationLabel} sets forth the governing requisites on ${topicLabel}: ${reqs}`
+          : `${citationLabel} governs ${topicLabel}.`;
         const ratio = cleanExportText(b.application_ratio || '');
-        const combinedExc = [cleanExportText(b.statutory_exceptions || ''), cleanExportText(b.jurisprudential_exceptions || '')].filter(Boolean).join(' ');
+        const combinedExc = [cleanExportText(b.statutory_exceptions || ''), cleanExportText(b.jurisprudential_exceptions || '')].filter(Boolean).join('\n');
         const excClause = formatExceptionClause(combinedExc);
-        analysisText = [ratio, excClause].filter(Boolean).join(' ').trim();
-        conclusionText = `Hence, ${answerText}`;
+        analysisText = [ratio, excClause].filter(Boolean).join('\n');
+        conclusionText = `Accordingly, ${topicLabel} is determined under ${citationLabel} based on the foregoing elements and exceptions.`;
       } else if (card.benchmark_fir) {
         const f = card.benchmark_fir;
         answerText = cleanExportText(f.ruling || f.ratio_doctrine || '') || `Resolved under ${citationLabel}.`;
@@ -6253,27 +6376,27 @@ function extractCardParagraphsForExport(c) {
         const issue = cleanExportText(f.issue || '');
         const excClause = formatExceptionClause(f.exceptions || '');
         const factNote = [facts, issue].filter(Boolean).join(' ');
-        analysisText = [factNote, excClause].filter(Boolean).join(' ').trim();
-        conclusionText = `Hence, ${answerText}`;
+        analysisText = [factNote, excClause].filter(Boolean).join('\n');
+        conclusionText = `Accordingly, the resolution of ${topicLabel} under ${citationLabel} follows the controlling doctrine stated above.`;
       } else if (card.benchmark_comparative) {
         const comp = card.benchmark_comparative;
         answerText = cleanExportText(comp.comparative_synthesis || '') || `Harmonized under ${citationLabel}.`;
         basisText = citationLabel;
-        const compBody = [cleanExportText(comp.case_a_summary || ''), cleanExportText(comp.case_b_summary || '')].filter(Boolean).join(' ');
+        const compBody = [cleanExportText(comp.case_a_summary || ''), cleanExportText(comp.case_b_summary || '')].filter(Boolean).join('\n');
         const excClause = formatExceptionClause(comp.exceptions || '');
-        analysisText = [compBody, excClause].filter(Boolean).join(' ').trim();
-        conclusionText = `Hence, ${answerText}`;
+        analysisText = [compBody, excClause].filter(Boolean).join('\n');
+        conclusionText = `Accordingly, the comparison of ${topicLabel} under ${citationLabel} turns on the distinction established above.`;
       } else {
         const fallback = cleanExportText(card.answer || card.model_answer || card.explanation || '');
         const excClause = formatExceptionClause(card.exceptions || '');
         answerText = fallback || `${topicLabel} is governed by ${citationLabel}.`;
         basisText = citationLabel;
-        analysisText = [fallback, excClause].filter(Boolean).join(' ').trim();
-        conclusionText = `Hence, ${answerText}`;
+        analysisText = [fallback, excClause].filter(Boolean).join('\n');
+        conclusionText = `Accordingly, ${topicLabel} is governed by ${citationLabel}.`;
       }
 
-      const rawCombined = [answerText, basisText, analysisText, conclusionText].filter(Boolean).join('\n');
-      return splitHangingItems(rawCombined);
+      const combined = [answerText, basisText, analysisText, conclusionText].filter(Boolean).join('\n');
+      return splitHangingItems(combined);
     }
 
     async function exportDeckAsMarkdownStudySheet(deckId) {
@@ -6292,7 +6415,7 @@ function extractCardParagraphsForExport(c) {
         const qNum = idx + 1;
         const prompt = cleanExportText(card.question_text || card.question || card.topic || `Card ${qNum}`);
         const choices = card.mcq_choices || {};
-        const ansLetter = String(card.correct_choice || 'a').toLowerCase();
+        const ansLetter = String(card.correct_choice || 'a').toUpperCase();
 
         md += `${qNum}. **${prompt}**\n\n`;
         ['a', 'b', 'c', 'd'].forEach(letter => {
@@ -6328,365 +6451,7 @@ function extractCardParagraphsForExport(c) {
     function buildAnswerKeyParagraphXml(ansLetter) {
       const rPrNormal = '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
       const rPrBold = '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
-      return `<w:p><w:pPr><w:spacing w:before="80" w:after="120" w:line="276" w:lineRule="auto"/></w:pPr><w:r>${rPrNormal}<w:t xml:space="preserve">Answer: </w:t></w:r><w:r>${rPrBold}<w:t>${xmlEscape(ansLetter)}</w:t></w:r></w:p>`;
-    }
-
-    function xmlEscape(str) {
-      return String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&apos;');
-    }
-
-    function buildDocxParagraphXml(text, opts = {}) {
-      const bold = Boolean(opts.bold);
-      const leftTwips = opts.leftTwips || 0;
-      const hangingTwips = opts.hangingTwips || 0;
-      const spaceAfterTwips = opts.spaceAfterTwips !== undefined ? opts.spaceAfterTwips : 120;
-      const spaceBeforeTwips = opts.spaceBeforeTwips || 0;
-
-      const indXml = (leftTwips || hangingTwips)
-        ? `<w:ind${leftTwips ? ` w:left="${leftTwips}"` : ''}${hangingTwips ? ` w:hanging="${hangingTwips}"` : ''}/>`
-        : '';
-
-      const pPrXml = `<w:pPr><w:spacing w:before="${spaceBeforeTwips}" w:after="${spaceAfterTwips}" w:line="276" w:lineRule="auto"/>${indXml}</w:pPr>`;
-      const rPrXml = bold
-        ? '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>'
-        : '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
-
-      return `<w:p>${pPrXml}<w:r>${rPrXml}<w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>`;
-    }
-
-    function computeCrc32(bytes) {
-      let crc = 0xFFFFFFFF;
-      for (let i = 0; i < bytes.length; i++) {
-        crc ^= bytes[i];
-        for (let bit = 0; bit < 8; bit++) {
-          crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
-        }
-      }
-      return (crc ^ 0xFFFFFFFF) >>> 0;
-    }
-
-    async function deflateRawBytes(bytes) {
-      if (typeof CompressionStream !== 'undefined') {
-        const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-        const buf = await new Response(stream).arrayBuffer();
-        return new Uint8Array(buf);
-      }
-      return bytes;
-    }
-
-    async function createDocxBlobFromParagraphs(paragraphsXml) {
-      const encoder = new TextEncoder();
-
-      const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-</Types>`;
-
-      const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>`;
-
-      const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>
-    ${paragraphsXml.join('\n    ')}
-    <w:sectPr>
-      <w:pgSz w:w="12240" w:h="15840"/>
-      <w:pgMar w:top="1152" w:right="1152" w:bottom="1152" w:left="1152"/>
-    </w:sectPr>
-  </w:body>
-</w:document>`;
-
-      const entries = [
-        { name: '[Content_Types].xml', data: encoder.encode(contentTypesXml) },
-        { name: '_rels/.rels', data: encoder.encode(relsXml) },
-        { name: 'word/document.xml', data: encoder.encode(documentXml) }
-      ];
-
-      const useDeflate = typeof CompressionStream !== 'undefined';
-      const localParts = [];
-      const centralParts = [];
-      let offset = 0;
-
-      for (const entry of entries) {
-        const nameBytes = encoder.encode(entry.name);
-        const crc = computeCrc32(entry.data);
-        const compressed = useDeflate ? await deflateRawBytes(entry.data) : entry.data;
-        const method = useDeflate ? 8 : 0;
-
-        const localHeader = new Uint8Array(30 + nameBytes.length);
-        const lv = new DataView(localHeader.buffer);
-        lv.setUint32(0, 0x04034b50, true);
-        lv.setUint16(4, 20, true);
-        lv.setUint16(6, 0x0800, true); // UTF-8 flag
-        lv.setUint16(8, method, true);
-        lv.setUint16(10, 0, true);
-        lv.setUint16(12, 0, true);
-        lv.setUint32(14, crc, true);
-        lv.setUint32(18, compressed.length, true);
-        lv.setUint32(22, entry.data.length, true);
-        lv.setUint16(26, nameBytes.length, true);
-        lv.setUint16(28, 0, true);
-        localHeader.set(nameBytes, 30);
-
-        localParts.push(localHeader, compressed);
-
-        const cdHeader = new Uint8Array(46 + nameBytes.length);
-        const cv = new DataView(cdHeader.buffer);
-        cv.setUint32(0, 0x02014b50, true);
-        cv.setUint16(4, 20, true);
-        cv.setUint16(6, 20, true);
-        cv.setUint16(8, 0x0800, true);
-        cv.setUint16(10, method, true);
-        cv.setUint16(12, 0, true);
-        cv.setUint16(14, 0, true);
-        cv.setUint32(16, crc, true);
-        cv.setUint32(20, compressed.length, true);
-        cv.setUint32(24, entry.data.length, true);
-        cv.setUint16(28, nameBytes.length, true);
-        cv.setUint16(30, 0, true);
-        cv.setUint16(32, 0, true);
-        cv.setUint16(34, 0, true);
-        cv.setUint16(36, 0, true);
-        cv.setUint32(38, 0, true);
-        cv.setUint32(42, offset, true);
-        cdHeader.set(nameBytes, 46);
-
-        centralParts.push(cdHeader);
-        offset += localHeader.length + compressed.length;
-      }
-
-      const centralSize = centralParts.reduce((sum, p) => sum + p.length, 0);
-      const eocd = new Uint8Array(22);
-      const ev = new DataView(eocd.buffer);
-      ev.setUint32(0, 0x06054b50, true);
-      ev.setUint16(4, 0, true);
-      ev.setUint16(6, 0, true);
-      ev.setUint16(8, entries.length, true);
-      ev.setUint16(10, entries.length, true);
-      ev.setUint32(12, centralSize, true);
-      ev.setUint32(16, offset, true);
-      ev.setUint16(20, 0, true);
-
-      return new Blob([...localParts, ...centralParts, eocd], {
-        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-      });
-    }
-
-    async function saveDocxBlob(blob, defaultFilename) {
-      if (window.__TAURI__?.dialog && window.__TAURI__?.fs) {
-        try {
-          const filePath = await window.__TAURI__.dialog.save({
-            defaultPath: defaultFilename,
-            filters: [{ name: 'Word Document (.docx)', extensions: ['docx'] }]
-          });
-          if (filePath) {
-            const bytes = new Uint8Array(await blob.arrayBuffer());
-            await window.__TAURI__.fs.writeBinaryFile(filePath, bytes);
-            return true;
-          }
-          return false;
-        } catch (err) {
-          console.warn('Tauri binary save fallback:', err);
-        }
-      }
-
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = defaultFilename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      return true;
-    }
-
-    function xmlEscape(str) {
-      return String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&apos;');
-    }
-
-    function buildDocxParagraphXml(text, opts = {}) {
-      const bold = Boolean(opts.bold);
-      const leftTwips = opts.leftTwips || 0;
-      const hangingTwips = opts.hangingTwips || 0;
-      const spaceAfterTwips = opts.spaceAfterTwips !== undefined ? opts.spaceAfterTwips : 120;
-      const spaceBeforeTwips = opts.spaceBeforeTwips || 0;
-
-      const indXml = (leftTwips || hangingTwips)
-        ? `<w:ind${leftTwips ? ` w:left="${leftTwips}"` : ''}${hangingTwips ? ` w:hanging="${hangingTwips}"` : ''}/>`
-        : '';
-
-      const pPrXml = `<w:pPr><w:spacing w:before="${spaceBeforeTwips}" w:after="${spaceAfterTwips}" w:line="276" w:lineRule="auto"/>${indXml}</w:pPr>`;
-      const rPrXml = bold
-        ? '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>'
-        : '<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>';
-
-      return `<w:p>${pPrXml}<w:r>${rPrXml}<w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>`;
-    }
-
-    function computeCrc32(bytes) {
-      let crc = 0xFFFFFFFF;
-      for (let i = 0; i < bytes.length; i++) {
-        crc ^= bytes[i];
-        for (let bit = 0; bit < 8; bit++) {
-          crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
-        }
-      }
-      return (crc ^ 0xFFFFFFFF) >>> 0;
-    }
-
-    async function deflateRawBytes(bytes) {
-      if (typeof CompressionStream !== 'undefined') {
-        const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-        const buf = await new Response(stream).arrayBuffer();
-        return new Uint8Array(buf);
-      }
-      return bytes;
-    }
-
-    async function createDocxBlobFromParagraphs(paragraphsXml) {
-      const encoder = new TextEncoder();
-
-      const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-</Types>`;
-
-      const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>`;
-
-      const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>
-    ${paragraphsXml.join('\n    ')}
-    <w:sectPr>
-      <w:pgSz w:w="12240" w:h="15840"/>
-      <w:pgMar w:top="1152" w:right="1152" w:bottom="1152" w:left="1152"/>
-    </w:sectPr>
-  </w:body>
-</w:document>`;
-
-      const entries = [
-        { name: '[Content_Types].xml', data: encoder.encode(contentTypesXml) },
-        { name: '_rels/.rels', data: encoder.encode(relsXml) },
-        { name: 'word/document.xml', data: encoder.encode(documentXml) }
-      ];
-
-      const useDeflate = typeof CompressionStream !== 'undefined';
-      const localParts = [];
-      const centralParts = [];
-      let offset = 0;
-
-      for (const entry of entries) {
-        const nameBytes = encoder.encode(entry.name);
-        const crc = computeCrc32(entry.data);
-        const compressed = useDeflate ? await deflateRawBytes(entry.data) : entry.data;
-        const method = useDeflate ? 8 : 0;
-
-        const localHeader = new Uint8Array(30 + nameBytes.length);
-        const lv = new DataView(localHeader.buffer);
-        lv.setUint32(0, 0x04034b50, true);
-        lv.setUint16(4, 20, true);
-        lv.setUint16(6, 0x0800, true); // UTF-8 flag
-        lv.setUint16(8, method, true);
-        lv.setUint16(10, 0, true);
-        lv.setUint16(12, 0, true);
-        lv.setUint32(14, crc, true);
-        lv.setUint32(18, compressed.length, true);
-        lv.setUint32(22, entry.data.length, true);
-        lv.setUint16(26, nameBytes.length, true);
-        lv.setUint16(28, 0, true);
-        localHeader.set(nameBytes, 30);
-
-        localParts.push(localHeader, compressed);
-
-        const cdHeader = new Uint8Array(46 + nameBytes.length);
-        const cv = new DataView(cdHeader.buffer);
-        cv.setUint32(0, 0x02014b50, true);
-        cv.setUint16(4, 20, true);
-        cv.setUint16(6, 20, true);
-        cv.setUint16(8, 0x0800, true);
-        cv.setUint16(10, method, true);
-        cv.setUint16(12, 0, true);
-        cv.setUint16(14, 0, true);
-        cv.setUint32(16, crc, true);
-        cv.setUint32(20, compressed.length, true);
-        cv.setUint32(24, entry.data.length, true);
-        cv.setUint16(28, nameBytes.length, true);
-        cv.setUint16(30, 0, true);
-        cv.setUint16(32, 0, true);
-        cv.setUint16(34, 0, true);
-        cv.setUint16(36, 0, true);
-        cv.setUint32(38, 0, true);
-        cv.setUint32(42, offset, true);
-        cdHeader.set(nameBytes, 46);
-
-        centralParts.push(cdHeader);
-        offset += localHeader.length + compressed.length;
-      }
-
-      const centralSize = centralParts.reduce((sum, p) => sum + p.length, 0);
-      const eocd = new Uint8Array(22);
-      const ev = new DataView(eocd.buffer);
-      ev.setUint32(0, 0x06054b50, true);
-      ev.setUint16(4, 0, true);
-      ev.setUint16(6, 0, true);
-      ev.setUint16(8, entries.length, true);
-      ev.setUint16(10, entries.length, true);
-      ev.setUint32(12, centralSize, true);
-      ev.setUint32(16, offset, true);
-      ev.setUint16(20, 0, true);
-
-      return new Blob([...localParts, ...centralParts, eocd], {
-        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-      });
-    }
-
-    async function saveDocxBlob(blob, defaultFilename) {
-      if (window.__TAURI__?.dialog && window.__TAURI__?.fs) {
-        try {
-          const filePath = await window.__TAURI__.dialog.save({
-            defaultPath: defaultFilename,
-            filters: [{ name: 'Word Document (.docx)', extensions: ['docx'] }]
-          });
-          if (filePath) {
-            const bytes = new Uint8Array(await blob.arrayBuffer());
-            await window.__TAURI__.fs.writeBinaryFile(filePath, bytes);
-            return true;
-          }
-          return false;
-        } catch (err) {
-          console.warn('Tauri binary save fallback:', err);
-        }
-      }
-
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = defaultFilename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      return true;
+      return `<w:p><w:pPr><w:spacing w:before="80" w:after="100" w:line="276" w:lineRule="auto"/></w:pPr><w:r>${rPrNormal}<w:t xml:space="preserve">Answer: </w:t></w:r><w:r>${rPrBold}<w:t>${xmlEscape(ansLetter)}</w:t></w:r></w:p>`;
     }
 
     async function exportDeckAsWordDoc(deckId) {
@@ -6705,37 +6470,35 @@ function extractCardParagraphsForExport(c) {
         const qNum = idx + 1;
         const prompt = cleanExportText(card.question_text || card.question || card.topic || `Card ${qNum}`);
         const choices = card.mcq_choices || {};
-        const ansLetter = String(card.correct_choice || 'a').toLowerCase();
+        const ansLetter = String(card.correct_choice || 'a').toUpperCase();
 
         paragraphsXml.push(buildDocxParagraphXml(`${qNum}. ${prompt}`, { bold: true, spaceBeforeTwips: 160, spaceAfterTwips: 80 }));
         ['a', 'b', 'c', 'd'].forEach(letter => {
           paragraphsXml.push(buildDocxParagraphXml(`${letter}. ${cleanExportText(choices[letter] || '')}`, { leftTwips: 360, spaceAfterTwips: 40 }));
         });
-        paragraphsXml.push(buildDocxParagraphXml(`Answer: ${ansLetter}`, { spaceBeforeTwips: 80, spaceAfterTwips: 120 }));
+        paragraphsXml.push(buildAnswerKeyParagraphXml(ansLetter));
 
-        const sections = buildCardAlacSections(card);
-        sections.forEach(sec => {
-          paragraphsXml.push(buildDocxParagraphXml(sec.label, { spaceBeforeTwips: 100, spaceAfterTwips: 60 }));
-          sec.items.forEach(it => {
-            if (it.kind === 'num') {
-              paragraphsXml.push(buildDocxParagraphXml(`${it.num}. ${it.body}`, { leftTwips: 720, hangingTwips: 360, spaceAfterTwips: 60 }));
-            } else if (it.kind === 'alpha') {
-              paragraphsXml.push(buildDocxParagraphXml(`${it.letter}. ${it.body}`, { leftTwips: 1080, hangingTwips: 360, spaceAfterTwips: 40 }));
-            } else if (it.kind === 'roman') {
-              paragraphsXml.push(buildDocxParagraphXml(`${it.num}. ${it.body}`, { leftTwips: 1440, hangingTwips: 360, spaceAfterTwips: 40 }));
-            } else {
-              paragraphsXml.push(buildDocxParagraphXml(it.body, { spaceAfterTwips: 80 }));
-            }
-          });
+        const lines = buildStreamlinedAlacLines(card);
+        lines.forEach(it => {
+          if (it.kind === 'num') {
+            paragraphsXml.push(buildDocxParagraphXml(`${it.num}. ${it.body}`, { leftTwips: 720, hangingTwips: 360, spaceAfterTwips: 60 }));
+          } else if (it.kind === 'alpha') {
+            paragraphsXml.push(buildDocxParagraphXml(`${it.letter}. ${it.body}`, { leftTwips: 1080, hangingTwips: 360, spaceAfterTwips: 40 }));
+          } else if (it.kind === 'roman') {
+            paragraphsXml.push(buildDocxParagraphXml(`${it.num}. ${it.body}`, { leftTwips: 1440, hangingTwips: 360, spaceAfterTwips: 40 }));
+          } else {
+            paragraphsXml.push(buildDocxParagraphXml(it.body, { spaceAfterTwips: 80 }));
+          }
         });
 
-        paragraphsXml.push(buildDocxParagraphXml('', { spaceAfterTwips: 180 }));
+        paragraphsXml.push(buildDocxParagraphXml('', { spaceAfterTwips: 160 }));
       }
 
       const docxBlob = await createDocxBlobFromParagraphs(paragraphsXml);
       const fileName = `${deck.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_ALAC.docx`;
       await saveDocxBlob(docxBlob, fileName);
     }
+
     async function renderDeckListUI() {
       const decks = await dbGetAll('decks');
       const searchQuery = document.getElementById('deckLibrarySearchInput')?.value.toLowerCase() || '';
