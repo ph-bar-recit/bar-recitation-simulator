@@ -5917,27 +5917,132 @@ function extractCardParagraphsForExport(c) {
       return paras.filter(Boolean);
     }
 
+    function splitHangingItems(rawText) {
+      if (!rawText) return [];
+      const normalized = String(rawText)
+        .replace(/\*\*/g, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\s+(?=\(\d+\)\s+|\d+\.\s+)/g, '\n')
+        .replace(/\s+(?=\([a-h]\)\s+|[a-h]\.\s+)/gi, '\n')
+        .replace(/\s+(?=\((?:i|ii|iii|iv|v|vi)\)\s+)/gi, '\n')
+        .replace(/\n{2,}/g, '\n')
+        .trim();
+
+      return normalized.split('\n').map(line => {
+        const t = line.trim();
+        if (!t) return null;
+        if (/^(?:\((\d+)\)|(\d+)\.)\s*(.+)$/.test(t)) {
+          const m = t.match(/^(?:\((\d+)\)|(\d+)\.)\s*(.+)$/);
+          return { kind: 'num', num: m[1] || m[2], body: m[3].trim() };
+        }
+        if (/^(?:\(([a-h])\)|([a-h])\.)\s*(.+)$/i.test(t)) {
+          const m = t.match(/^(?:\(([a-h])\)|([a-h])\.)\s*(.+)$/i);
+          return { kind: 'alpha', letter: (m[1] || m[2]).toLowerCase(), body: m[3].trim() };
+        }
+        if (/^\(((?:i|ii|iii|iv|v|vi))\)\s*(.+)$/i.test(t)) {
+          const m = t.match(/^\(((?:i|ii|iii|iv|v|vi))\)\s*(.+)$/i);
+          return { kind: 'roman', num: m[1].toLowerCase(), body: m[2].trim() };
+        }
+        return { kind: 'para', body: t };
+      }).filter(Boolean);
+    }
+
+    function buildCardAlacSections(card) {
+      const stripBolds = (str) => sanitizeQuestionPrompt(String(str || '').replace(/\*\*/g, '').trim());
+
+      let answerText = '';
+      let legalBasisText = '';
+      let analysisText = '';
+      let conclusionText = '';
+
+      if (card.benchmark_alac) {
+        const a = card.benchmark_alac;
+        answerText = stripBolds(a.p1_direct_answer || '');
+        legalBasisText = stripBolds(a.p2_legal_basis || '');
+        analysisText = stripBolds(a.p3_analysis || '');
+        conclusionText = stripBolds(a.p4_conclusion || '');
+      } else if (card.benchmark_codal_breakdown) {
+        const b = card.benchmark_codal_breakdown;
+        answerText = stripBolds(b.operative_rule_summary || card.codal_provision_text || '');
+        legalBasisText = stripBolds([card.rule_citation || card.topic || '', b.elements_requisites || ''].filter(Boolean).join(' ? '));
+        analysisText = stripBolds([b.statutory_exceptions || '', b.jurisprudential_exceptions || ''].filter(Boolean).join('\n'));
+        conclusionText = stripBolds(b.application_ratio || '');
+      } else if (card.benchmark_fir) {
+        const f = card.benchmark_fir;
+        answerText = stripBolds(f.ruling || '');
+        legalBasisText = stripBolds([card.rule_citation || card.topic || '', f.ratio_doctrine || ''].filter(Boolean).join(' ? '));
+        analysisText = stripBolds([f.facts || '', f.issue || ''].filter(Boolean).join('\n'));
+        conclusionText = stripBolds(f.ratio_doctrine || f.ruling || '');
+      } else if (card.benchmark_comparative) {
+        const comp = card.benchmark_comparative;
+        answerText = stripBolds(comp.comparative_synthesis || '');
+        legalBasisText = stripBolds(card.rule_citation || card.topic || '');
+        analysisText = stripBolds([comp.case_a_summary || '', comp.case_b_summary || ''].filter(Boolean).join('\n'));
+        conclusionText = stripBolds(comp.comparative_synthesis || '');
+      }
+
+      if (!answerText && !legalBasisText && !analysisText && !conclusionText) {
+        const fallback = stripBolds(card.answer || card.model_answer || card.explanation || '');
+        answerText = fallback;
+        legalBasisText = stripBolds(card.rule_citation || card.topic || '');
+        analysisText = fallback;
+        conclusionText = fallback;
+      }
+
+      return [
+        { label: 'Answer', items: splitHangingItems(answerText) },
+        { label: 'Legal Basis', items: splitHangingItems(legalBasisText) },
+        { label: 'Analysis', items: splitHangingItems(analysisText) },
+        { label: 'Conclusion', items: splitHangingItems(conclusionText) }
+      ].filter(sec => sec.items.length > 0);
+    }
+
     async function exportDeckAsMarkdownStudySheet(deckId) {
       const deck = await dbGet('decks', deckId);
       if (!deck || !deck.cards || deck.cards.length === 0) return;
 
-      const stripBolds = (str) => (str || '').replace(/\*\*/g, '').trim();
+      const pool = deck.cards;
       let md = '';
 
-      deck.cards.forEach((c, idx) => {
-        const qNum = idx + 1;
-        const rawQuestion = c.question_text || c.question || '';
-        const question = sanitizeQuestionPrompt(stripBolds(rawQuestion));
-        md += `**${formatExportQuestion(c, qNum, c.mcq_choices || null, c.correct_choice)}**\n\n`;
-        md += `${question}\n\n`;
-        const cleanParas = extractCardParagraphsForExport(c).map(p => sanitizeQuestionPrompt(p));
-        md += cleanParas.join('\n\n');
-        md += `\n\n`;
-      });
+      for (let idx = 0; idx < deck.cards.length; idx++) {
+        const rawCard = deck.cards[idx];
+        const { card } = typeof window.ensureCardMcqs === 'function'
+          ? await window.ensureCardMcqs({ ...rawCard }, pool)
+          : { card: rawCard };
 
-      const fileName = `${deck.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_WordReady.md`;
+        const qNum = idx + 1;
+        const prompt = sanitizeQuestionPrompt(String(card.question_text || card.question || card.topic || `Card ${qNum}`).replace(/\*\*/g, '').trim());
+        const choices = card.mcq_choices || {};
+        const ansLetter = String(card.correct_choice || 'a').toLowerCase();
+
+        md += `${qNum}. **${prompt}**\n\n`;
+        ['a', 'b', 'c', 'd'].forEach(letter => {
+          md += `${letter}. ${sanitizeQuestionPrompt(String(choices[letter] || '').replace(/\*\*/g, '').trim())}\n`;
+        });
+        md += `\nAnswer: ${ansLetter}\n\n`;
+
+        const sections = buildCardAlacSections(card);
+        sections.forEach(sec => {
+          md += `${sec.label}\n`;
+          sec.items.forEach(it => {
+            if (it.kind === 'num') {
+              md += `${it.num}. ${it.body}\n`;
+            } else if (it.kind === 'alpha') {
+              md += `    ${it.letter}. ${it.body}\n`;
+            } else if (it.kind === 'roman') {
+              md += `        ${it.num}. ${it.body}\n`;
+            } else {
+              md += `${it.body}\n`;
+            }
+          });
+          md += `\n`;
+        });
+        md += `\n`;
+      }
+
+      const fileName = `${deck.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_ALAC_StudySheet.md`;
       await exportWithSaveDialog(
-        '\uFEFF' + md,
+        '\uFEFF' + md.trim() + '\n',
         fileName,
         'text/markdown;charset=utf-8',
         'Markdown Study Sheet (.md)',
