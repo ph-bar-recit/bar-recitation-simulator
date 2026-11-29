@@ -5279,6 +5279,12 @@ async function launchActiveCard(qIndex) {
         });
         const fbEl = document.getElementById('mcqFeedback');
         if (fbEl) fbEl.innerText = '';
+        if (backfillResult?.card) {
+          Object.assign(currentItem, backfillResult.card);
+          state.activeCardItem = currentItem;
+          state.currentBenchmarkPayload = backfillResult.card;
+        }
+        state.mcqAnswered = false;
         const activeChoices = backfillResult?.card?.mcq_choices || state.currentBenchmarkPayload?.mcq_choices || currentItem?.mcq_choices || {};
         ['A', 'B', 'C', 'D'].forEach(L => {
           const lbl = document.getElementById('mcqLabel' + L);
