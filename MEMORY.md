@@ -1,0 +1,1 @@
+- [Log MCQ Fix](log-mcq-fix.md) — Fixed `ensureCardMcqs` and `updateAuthUIState` in `src/index.html`.

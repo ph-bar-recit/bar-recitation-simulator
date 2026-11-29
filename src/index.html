@@ -6054,43 +6054,57 @@ function extractCardParagraphsForExport(c) {
       const deck = await dbGet('decks', deckId);
       if (!deck || !deck.cards || deck.cards.length === 0) return;
 
-      const stripBolds = (str) => (str || '').replace(/\*\*/g, '').trim();
-      let docHtml = `<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
-      <head>
-        <meta charset='utf-8'>
-        <title>${escapeHtml(deck.title)}</title>
-        <style>
-          body { font-family: 'Georgia', 'Times New Roman', serif; font-size: 11pt; line-height: 1.5; color: #000; margin: 1in; }
-          .doc-header { font-weight: bold; font-size: 13pt; margin-bottom: 14pt; border-bottom: 1.5px solid #000; padding-bottom: 6pt; }
-          .q-title { font-weight: bold; font-size: 11.5pt; margin-top: 18pt; margin-bottom: 6pt; }
-          .q-prompt { font-weight: bold; font-size: 11pt; margin-bottom: 12pt; }
-          .ans-para { text-indent: 0.5in; margin-top: 0; margin-bottom: 12pt; text-align: justify; }
-          hr { border: none; border-top: 1px solid #ccc; margin: 20pt 0; }
-        </style>
-      </head>
-      <body>
-        <div class="doc-header">${escapeHtml(deck.subject || currentSubjectName)} — ${escapeHtml(deck.title)} [${escapeHtml(state.operatingPipeline)}]</div>`;
+      const pool = deck.cards;
+      let cardsHtml = '';
 
-      deck.cards.forEach((c, idx) => {
+      for (let idx = 0; idx < deck.cards.length; idx++) {
+        const rawCard = deck.cards[idx];
+        const { card } = typeof window.ensureCardMcqs === 'function'
+          ? await window.ensureCardMcqs({ ...rawCard }, pool)
+          : { card: rawCard };
+
         const qNum = idx + 1;
-        const headerLine = formatExportQuestionHeader(c, qNum);
-        const rawQuestion = c.question_text || c.question || '';
-        const question = sanitizeQuestionPrompt(stripBolds(rawQuestion));
+        const prompt = sanitizeQuestionPrompt(String(card.question_text || card.question || card.topic || `Card ${qNum}`).replace(/\*\*/g, '').trim());
+        const choices = card.mcq_choices || {};
+        const ansLetter = String(card.correct_choice || 'a').toLowerCase();
 
-        docHtml += `<div class="q-title">${escapeHtml(headerLine)}</div>`;
-        docHtml += `<div class="q-prompt">${escapeHtml(question)}</div>`;
+        cardsHtml += `<p style="margin:14pt 0 6pt 0;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:bold;color:#111827;text-align:left;">${qNum}. ${escapeHtml(prompt)}</p>\n`;
+        ['a', 'b', 'c', 'd'].forEach(letter => {
+          const optText = sanitizeQuestionPrompt(String(choices[letter] || '').replace(/\*\*/g, '').trim());
+          cardsHtml += `<p style="margin:2pt 0 2pt 18pt;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:normal;color:#111827;text-align:left;">${letter}. ${escapeHtml(optText)}</p>\n`;
+        });
+        cardsHtml += `<p style="margin:8pt 0 10pt 0;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:normal;color:#111827;text-align:left;">Answer: ${escapeHtml(ansLetter)}</p>\n`;
 
-        const cleanParas = extractCardParagraphsForExport(c).map(p => sanitizeQuestionPrompt(p));
-        cleanParas.forEach(p => {
-          docHtml += `<p class="ans-para">${escapeHtml(p)}</p>`;
+        const sections = buildCardAlacSections(card);
+        sections.forEach(sec => {
+          cardsHtml += `<p style="margin:10pt 0 4pt 0;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:normal;color:#111827;text-align:left;">${escapeHtml(sec.label)}</p>\n`;
+          sec.items.forEach(it => {
+            if (it.kind === 'num') {
+              cardsHtml += `<p style="margin:3pt 0 3pt 36pt;text-indent:-18pt;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:normal;color:#111827;text-align:left;">${escapeHtml(it.num)}. ${escapeHtml(it.body)}</p>\n`;
+            } else if (it.kind === 'alpha') {
+              cardsHtml += `<p style="margin:2pt 0 2pt 54pt;text-indent:-18pt;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:normal;color:#111827;text-align:left;">${escapeHtml(it.letter)}. ${escapeHtml(it.body)}</p>\n`;
+            } else if (it.kind === 'roman') {
+              cardsHtml += `<p style="margin:2pt 0 2pt 72pt;text-indent:-18pt;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:normal;color:#111827;text-align:left;">${escapeHtml(it.num)}. ${escapeHtml(it.body)}</p>\n`;
+            } else {
+              cardsHtml += `<p style="margin:4pt 0 8pt 0;font-family:Calibri,Arial,sans-serif;font-size:11pt;font-weight:normal;color:#111827;text-align:left;">${escapeHtml(it.body)}</p>\n`;
+            }
+          });
         });
 
-        docHtml += `<hr/>`;
-      });
+        cardsHtml += `<p style="margin:0 0 14pt 0;font-size:11pt;">&nbsp;</p>\n`;
+      }
 
-      docHtml += `</body></html>`;
+      const docHtml = `<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
+<head>
+  <meta charset='utf-8'>
+  <title>${escapeHtml(deck.title)}</title>
+</head>
+<body style="font-family:Calibri,Arial,sans-serif;font-size:11pt;line-height:1.45;color:#111827;margin:0.85in;text-align:left;">
+${cardsHtml}
+</body>
+</html>`;
 
-      const fileName = `${deck.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_Word.doc`;
+      const fileName = `${deck.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_ALAC_Word.doc`;
       await exportWithSaveDialog(
         '\uFEFF' + docHtml,
         fileName,
@@ -6099,7 +6113,6 @@ function extractCardParagraphsForExport(c) {
         '.doc'
       );
     }
-
     async function renderDeckListUI() {
       const decks = await dbGetAll('decks');
       const searchQuery = document.getElementById('deckLibrarySearchInput')?.value.toLowerCase() || '';
