@@ -3003,10 +3003,11 @@
       renderSourcesList();
       evaluateGatekeeperState();
 
-      function updateAuthUIState(isLoggedIn) {
+      // Ensure global access
+      window.updateAuthUIState = function(isLoggedIn) {
         const btn = document.getElementById('authToggleBtn');
         if (btn) btn.textContent = isLoggedIn ? 'Disconnect Google Drive' : 'Connect Google Drive';
-      }
+      };
 
       // Check active Google OAuth session token
       const cachedToken = sessionStorage.getItem('bar_drive_access_token');
@@ -4751,57 +4752,6 @@ TASK:
 
       // Attach plausible Philippine Bar MCQs (0 ms, no AI) when AI omits them or for grounded/local cards.
 // Singleton per call: shuffles fixed bar distractors; correct always one of a-d.
-async function ensureCardMcqs(card, deckPool) {
-  if (card.mcq_choices && card.mcq_choices.a && card.mcq_choices.b && card.mcq_choices.c && card.mcq_choices.d && card.correct_choice) {
-    return { card, upgraded: false };
-  }
-
-  const benchmark = card.benchmark_codal_breakdown?.operative_rule_summary ||
-                    card.benchmark_fir?.ruling ||
-                    card.benchmark_alac?.p1_direct_answer ||
-                    card.benchmark_comparative?.comparative_synthesis;
-
-  if (!benchmark) return { card, upgraded: false };
-
-  const correctOption = benchmark
-    .replace(/a\./i, '')
-    .replace(/b\./i, '')
-    .replace(/c\./i, '')
-    .replace(/d\./i, '')
-    .trim()
-    .split('.')
-    .find(part => part.trim() !== '') || '';
-
-  const otherCards = deckPool.filter(c => c !== card);
-  const distractors = otherCards.slice(0, 3).map(c => {
-    const otherBenchmark = c.benchmark_codal_breakdown?.operative_rule_summary ||
-                          c.benchmark_fir?.ruling ||
-                          c.benchmark_alac?.p1_direct_answer ||
-                          c.benchmark_comparative?.comparative_synthesis;
-    return otherBenchmark
-      .replace(/a\./i, '')
-      .replace(/b\./i, '')
-      .replace(/c\./i, '')
-      .replace(/d\./i, '')
-      .trim()
-      .split('.')
-      .find(part => part.trim() !== '') || '';
-  });
-
-  const options = [correctOption, ...distractors];
-  const shuffled = [...options].sort(() => Math.random() - 0.5);
-
-  card.mcq_choices = {
-    a: shuffled[0],
-    b: shuffled[1],
-    c: shuffled[2],
-    d: shuffled[3]
-  };
-  card.correct_choice = ['a', 'b', 'c', 'd'][shuffled.indexOf(correctOption)];
-
-  return { card, upgraded: true };
-}
-
 async function ensureCardMcqs(card, deckPool = []) {
   if (card.mcq_choices?.a && card.mcq_choices?.b && card.mcq_choices?.c && card.mcq_choices?.d && card.correct_choice) {
     return { card, upgraded: false };
@@ -4827,6 +4777,7 @@ async function ensureCardMcqs(card, deckPool = []) {
   card.correct_choice = letters[opts.indexOf(correct)];
   return { card, upgraded: true };
 }
+
 
 function attachFallbackMcqs(parsed, callText) {
   const letters = ['a', 'b', 'c', 'd'];
@@ -11285,6 +11236,8 @@ async function saveCustomCard(addAnother = false) {
       return res;
     };
   }
+  // Global function exposure for external invocation
+  window.ensureCardMcqs = ensureCardMcqs;
 })();
 </script>
 <!-- TEST_HARNESS_RUNTIME_PATCH_END -->
