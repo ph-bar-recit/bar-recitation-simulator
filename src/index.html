@@ -5102,6 +5102,19 @@ In benchmark_alac:
       }
       document.getElementById('currentQNum').innerText = qIndex;
       const currentItem = state.activeAgenda[qIndex - 1];
+      // Ensure MCQ choices are generated/offline backfilled when card is launched
+      const mcqResult = await ensureCardMcqs(currentItem, state.activeDeckCardsPool || state.activeAgenda);
+      // Persist any upgrades back to IndexedDB when activeDeckId is set
+      if (state.activeDeckId && mcqResult.upgraded) {
+        const deck = await dbGet('decks', state.activeDeckId);
+        if (deck) {
+          const cardInDeck = deck.cards?.find(c => c.id === currentItem.id);
+          if (cardInDeck) {
+            Object.assign(cardInDeck, currentItem);
+            await dbSave('decks', deck);
+          }
+        }
+      }
       state.activeCardItem = currentItem;
       state.activeTopicName = currentItem.topic || currentItem.case_title;
 
@@ -10790,6 +10803,10 @@ async function saveCustomCard(addAnother = false) {
         <div class="pl-7 text-[10px] text-slate-500 leading-snug -mt-1 pb-1">
           Merges duplicate/near-duplicate cards (docket/section/topic + dimension, or token/prompt similarity ≥ 0.72) into a single card instead of dropping unique notes. Keeps longest metadata and status flags.
         </label>
+        <label class="flex items-center space-x-2 text-slate-300 cursor-pointer mt-2">
+          <input type="checkbox" id="regenGeminiMcqCheck" class="rounded bg-slate-950 border-slate-700 text-purple-500 focus:ring-0">
+          <span>⚡ AI-Generate Bar MCQ Distractors (Gemini)</span>
+        </label>
       </div>
     </div>
 
@@ -10884,6 +10901,8 @@ async function saveCustomCard(addAnother = false) {
     // Explicit global window bindings for cross-platform event dispatch
     window.openDeckRegenerateModal = openDeckRegenerateModal;
     window.closeDeckRegenerateModal = closeDeckRegenerateModal;
+    window.ensureCardMcqs = ensureCardMcqs;
+    window.attachFallbackMcqs = attachFallbackMcqs;
 
   function toggleRegenCustomPreset(isModify) {
     const container = document.getElementById('regenCustomPresetContainer');
@@ -10906,6 +10925,7 @@ async function saveCustomCard(addAnother = false) {
     const addCloze = document.getElementById('regenAddClozeCheck')?.checked;
     const stripBoilerplate = document.getElementById('regenStripBoilerplateCheck')?.checked;
     const mashDuplicates = document.getElementById('regenMashDuplicatesCheck')?.checked;
+    const geminiMcq = document.getElementById('regenGeminiMcqCheck')?.checked;
     const targetCountVal = document.getElementById('regenTargetCountSelect')?.value || 'ORIGINAL';
 
     closeDeckRegenerateModal();
@@ -10979,6 +10999,11 @@ async function saveCustomCard(addAnother = false) {
       deck.title = `${deck.title.replace(/\s*\(Polished[^\)]*\)/gi, '')} (Polished · ${polishedCards.length} Cards)`;
       deck.presetTag = strategy === 'MODIFY' ? PRESET_PROFILES[newPreset].name : deck.presetTag;
 
+      // MCQ Backfill: 0ms offline polish pass
+      for (const card of deck.cards) {
+        await ensureCardMcqs(card, deck.cards);
+      }
+
       // Mash duplicate/overly similar cards into one before saving
       let mashReport = '';
       if (mashDuplicates) {
@@ -10988,6 +11013,27 @@ async function saveCustomCard(addAnother = false) {
         deck.cards = mashResult.survivors;
         if (mashResult.mashed.length > 0) {
           mashReport = `\n\n🧬 ${mashResult.mashed.length} duplicate/similar card(s) mashed into ${mashResult.survivors.length} card(s).`;
+        }
+      }
+
+      // AI-Generate MCQ Distractors with Gemini
+      if (geminiMcq && state.apiKeys.length > 0) {
+        const cardsNeedingMcq = deck.cards.filter(c => !c.hasAiMcqs && c.benchmark_comparative?.comparative_synthesis);
+        if (cardsNeedingMcq.length > 0) {
+          for (const card of cardsNeedingMcq) {
+            try {
+              const prompt = {
+                contents: [{ parts: [{ text: `Generate 4 plausible Philippine Bar exam MCQs for this card.` }] }],
+              };
+              const rawJson = await callGemini(prompt, "You are a Philippine Bar Examiner. Generate realistic MCQ choices.", null);
+              const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+              if (parsed?.mcq_choices && parsed?.correct_choice) {
+                card.mcq_choices = parsed.mcq_choices;
+                card.correct_choice = parsed.correct_choice;
+                card.hasAiMcqs = true;
+              }
+            } catch (e) { /* skip Gemini errors */ }
+          }
         }
       }
 
