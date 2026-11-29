@@ -4988,29 +4988,44 @@ In benchmark_alac:
 
     window.ensureCardMcqs = async function ensureCardMcqs(card, deckPool = []) {
   if (!card || typeof card !== 'object') return { card, upgraded: false };
-  if (
+
+  const isMangled = (str) => /\b(?:Revi ed|exi tence|hi tory|tate|witne )\b/i.test(String(str || ''));
+  const hasValidChoices =
     card.mcq_choices &&
-    typeof card.mcq_choices.a === 'string' && card.mcq_choices.a.trim() &&
-    typeof card.mcq_choices.b === 'string' && card.mcq_choices.b.trim() &&
-    typeof card.mcq_choices.c === 'string' && card.mcq_choices.c.trim() &&
-    typeof card.mcq_choices.d === 'string' && card.mcq_choices.d.trim() &&
-    ['a', 'b', 'c', 'd'].includes(String(card.correct_choice || '').toLowerCase())
-  ) {
+    typeof card.mcq_choices.a === 'string' && card.mcq_choices.a.trim() && !isMangled(card.mcq_choices.a) &&
+    typeof card.mcq_choices.b === 'string' && card.mcq_choices.b.trim() && !isMangled(card.mcq_choices.b) &&
+    typeof card.mcq_choices.c === 'string' && card.mcq_choices.c.trim() && !isMangled(card.mcq_choices.c) &&
+    typeof card.mcq_choices.d === 'string' && card.mcq_choices.d.trim() && !isMangled(card.mcq_choices.d) &&
+    ['a', 'b', 'c', 'd'].includes(String(card.correct_choice || '').toLowerCase());
+
+  if (hasValidChoices) {
     card.correct_choice = String(card.correct_choice).toLowerCase();
     return { card, upgraded: false };
   }
 
   const extractSummary = (c) => {
     if (!c) return '';
-    const raw =
-      c.benchmark_codal_breakdown?.operative_rule_summary ||
-      c.benchmark_codal_breakdown?.elements_requisites ||
-      c.benchmark_fir?.ruling ||
-      c.benchmark_fir?.ratio_doctrine ||
-      c.benchmark_alac?.p1_direct_answer ||
-      c.benchmark_alac?.p2_legal_basis ||
-      c.benchmark_comparative?.comparative_synthesis ||
-      '';
+    const dimId = Number(c.dimensionId || c.forcedDimensionId || 0);
+    let raw = '';
+    if (c.benchmark_codal_breakdown) {
+      const b = c.benchmark_codal_breakdown;
+      if (dimId === 2) {
+        raw = b.elements_requisites || b.operative_rule_summary || '';
+      } else if (dimId === 3) {
+        raw = b.statutory_exceptions || b.jurisprudential_exceptions || b.operative_rule_summary || '';
+      } else {
+        raw = b.operative_rule_summary || b.elements_requisites || b.application_ratio || '';
+      }
+    } else if (c.benchmark_fir) {
+      raw = dimId === 5
+        ? (c.benchmark_fir.facts || c.benchmark_fir.ruling || '')
+        : (c.benchmark_fir.ratio_doctrine || c.benchmark_fir.ruling || '');
+    } else if (c.benchmark_alac) {
+      raw = c.benchmark_alac.p1_direct_answer || c.benchmark_alac.p2_legal_basis || '';
+    } else if (c.benchmark_comparative) {
+      raw = c.benchmark_comparative.comparative_synthesis || c.benchmark_comparative.case_a_summary || '';
+    }
+
     const cleaned = String(raw)
       .replace(/^[a-d][.)]\s*/i, '')
       .replace(/\s+/g, ' ')
@@ -5024,14 +5039,34 @@ In benchmark_alac:
   const correct = extractSummary(card);
   if (!correct) return { card, upgraded: false };
 
-  const pool = Array.isArray(deckPool) ? deckPool : [];
-  const sameScope = pool.filter(c => c && c !== card && (c.rule_citation === card.rule_citation || c.dimensionId === card.dimensionId));
-  const otherPool = pool.filter(c => c && c !== card && !sameScope.includes(c));
+  const activePool = Array.isArray(deckPool) && deckPool.length > 1
+    ? deckPool
+    : (Array.isArray(state?.activeAgenda) ? state.activeAgenda : []);
+
+  const cardIdKey = card.id || (card.topic + '::' + (card.dimensionId || ''));
+  const others = activePool.filter(c => {
+    if (!c || c === card) return false;
+    const k = c.id || (c.topic + '::' + (c.dimensionId || ''));
+    return k !== cardIdKey;
+  });
+
+  const sameScope = others.filter(c => c.rule_citation === card.rule_citation || c.dimensionId === card.dimensionId);
+  const diffScope = others.filter(c => !sameScope.includes(c));
+
+  // Shuffle candidate pool so different cards don't reuse the exact same first 3 distractors
+  const shuffle = (arr) => {
+    const a = [...arr];
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  };
 
   const distractors = [];
   const seen = new Set([correct.toLowerCase()]);
 
-  for (const candidate of [...sameScope, ...otherPool]) {
+  for (const candidate of [...shuffle(sameScope), ...shuffle(diffScope)]) {
     if (distractors.length >= 3) break;
     const text = extractSummary(candidate);
     if (text && !seen.has(text.toLowerCase())) {
@@ -5040,12 +5075,14 @@ In benchmark_alac:
     }
   }
 
-  const legalFallbacks = [
+  const legalFallbacks = shuffle([
     'The evidence is admissible only if formally offered and corroborated by independent proof of corpus delicti.',
     'The rule does not apply where the party failed to interpose a timely objection at the time the evidence was offered.',
     'The court has discretion to dispense with the requirement upon a showing of substantial compliance and absence of prejudice.',
-    'Such declaration is inadmissible hearsay unless the declarant is unavailable and the statement was made ante litem motam.'
-  ];
+    'Such declaration is inadmissible hearsay unless the declarant is unavailable and the statement was made ante litem motam.',
+    'Secondary evidence is admissible without accounting for the original whenever the document is in the custody of a third party.',
+    'Parol evidence is admissible to vary a written contract even without putting any ambiguity or mistake in issue in a verified pleading.'
+  ]);
   for (const fb of legalFallbacks) {
     if (distractors.length >= 3) break;
     if (!seen.has(fb.toLowerCase())) {
@@ -5054,12 +5091,7 @@ In benchmark_alac:
     }
   }
 
-  const options = [correct, ...distractors.slice(0, 3)];
-  for (let i = options.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [options[i], options[j]] = [options[j], options[i]];
-  }
-
+  const options = shuffle([correct, ...distractors.slice(0, 3)]);
   const letters = ['a', 'b', 'c', 'd'];
   card.mcq_choices = {
     a: options[0],
@@ -5210,7 +5242,16 @@ async function launchActiveCard(qIndex) {
         else state.activeDeckCardsPool.push(backfillResult.card);
 
 
-        document.getElementById('questionContainer').innerText = state.currentQuestionText;
+              document.getElementById('questionContainer').innerText = state.currentQuestionText;
+        ['A', 'B', 'C', 'D'].forEach(L => {
+          const btn = document.getElementById('mcqBtn' + L);
+          if (btn) {
+            btn.disabled = false;
+            btn.className = 'flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition font-mono whitespace-normal';
+          }
+        });
+        const fbEl = document.getElementById('mcqFeedback');
+        if (fbEl) fbEl.innerText = '';
         document.getElementById('submitAnswerBtn').disabled = false;
         document.getElementById('saveDeckHeaderBtn').classList.remove('hidden');
         updateWordCount();
