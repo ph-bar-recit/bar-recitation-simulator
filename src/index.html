@@ -5024,7 +5024,93 @@ In benchmark_alac:
         });
     }
 
-    async function launchActiveCard(qIndex) {
+    window.ensureCardMcqs = async function ensureCardMcqs(card, deckPool = []) {
+  if (!card || typeof card !== 'object') return { card, upgraded: false };
+  if (
+    card.mcq_choices &&
+    typeof card.mcq_choices.a === 'string' && card.mcq_choices.a.trim() &&
+    typeof card.mcq_choices.b === 'string' && card.mcq_choices.b.trim() &&
+    typeof card.mcq_choices.c === 'string' && card.mcq_choices.c.trim() &&
+    typeof card.mcq_choices.d === 'string' && card.mcq_choices.d.trim() &&
+    ['a', 'b', 'c', 'd'].includes(String(card.correct_choice || '').toLowerCase())
+  ) {
+    card.correct_choice = String(card.correct_choice).toLowerCase();
+    return { card, upgraded: false };
+  }
+
+  const extractSummary = (c) => {
+    if (!c) return '';
+    const raw =
+      c.benchmark_codal_breakdown?.operative_rule_summary ||
+      c.benchmark_codal_breakdown?.elements_requisites ||
+      c.benchmark_fir?.ruling ||
+      c.benchmark_fir?.ratio_doctrine ||
+      c.benchmark_alac?.p1_direct_answer ||
+      c.benchmark_alac?.p2_legal_basis ||
+      c.benchmark_comparative?.comparative_synthesis ||
+      '';
+    const cleaned = String(raw)
+      .replace(/^[a-d][.)]s*/i, '')
+      .replace(/s+/g, ' ')
+      .trim();
+    if (!cleaned) return '';
+    const sentences = cleaned.match(/[^.!?]+[.!?]+/g);
+    const pick = sentences ? sentences.slice(0, 2).join(' ').trim() : cleaned;
+    return pick.length > 220 ? pick.slice(0, 217).trim() + '...' : pick;
+  };
+
+  const correct = extractSummary(card);
+  if (!correct) return { card, upgraded: false };
+
+  const pool = Array.isArray(deckPool) ? deckPool : [];
+  const sameScope = pool.filter(c => c && c !== card && (c.rule_citation === card.rule_citation || c.dimensionId === card.dimensionId));
+  const otherPool = pool.filter(c => c && c !== card && !sameScope.includes(c));
+
+  const distractors = [];
+  const seen = new Set([correct.toLowerCase()]);
+
+  for (const candidate of [...sameScope, ...otherPool]) {
+    if (distractors.length >= 3) break;
+    const text = extractSummary(candidate);
+    if (text && !seen.has(text.toLowerCase())) {
+      seen.add(text.toLowerCase());
+      distractors.push(text);
+    }
+  }
+
+  const legalFallbacks = [
+    'The evidence is admissible only if formally offered and corroborated by independent proof of corpus delicti.',
+    'The rule does not apply where the party failed to interpose a timely objection at the time the evidence was offered.',
+    'The court has discretion to dispense with the requirement upon a showing of substantial compliance and absence of prejudice.',
+    'Such declaration is inadmissible hearsay unless the declarant is unavailable and the statement was made ante litem motam.'
+  ];
+  for (const fb of legalFallbacks) {
+    if (distractors.length >= 3) break;
+    if (!seen.has(fb.toLowerCase())) {
+      seen.add(fb.toLowerCase());
+      distractors.push(fb);
+    }
+  }
+
+  const options = [correct, ...distractors.slice(0, 3)];
+  for (let i = options.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [options[i], options[j]] = [options[j], options[i]];
+  }
+
+  const letters = ['a', 'b', 'c', 'd'];
+  card.mcq_choices = {
+    a: options[0],
+    b: options[1],
+    c: options[2],
+    d: options[3]
+  };
+  card.correct_choice = letters[options.indexOf(correct)];
+  return { card, upgraded: true };
+};
+const ensureCardMcqs = window.ensureCardMcqs;
+
+async function launchActiveCard(qIndex) {
       state.currentQuestionIndex = qIndex;
 
       // Part 4A-1: Auto-save active session state to localStorage
