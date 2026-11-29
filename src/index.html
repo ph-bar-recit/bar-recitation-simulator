@@ -5947,8 +5947,27 @@ function extractCardParagraphsForExport(c) {
       }).filter(Boolean);
     }
 
+    function formatExceptionStatement(rawExc) {
+      const cleaned = sanitizeQuestionPrompt(
+        String(rawExc || '')
+          .replace(/\*\*/g, '')
+          .replace(/^(?:express\s+)?(?:statutory\s+(?:and\s+jurisprudential\s+)?exceptions(?:\s*(?:&|and)\s*provisos)?|jurisprudential\s+exceptions(?:\s*(?:&|and)\s*qualifications)?|exceptions?)\s*[:.-]?\s*/i, '')
+          .trim()
+      );
+      if (!cleaned || /^(?:none|n\/a|not applicable|no known exceptions?)[.]?$/i.test(cleaned)) {
+        return 'There are no known exceptions.';
+      }
+      if (/^the exceptions are\b/i.test(cleaned)) {
+        return /[.!?]$/.test(cleaned) ? cleaned : cleaned + '.';
+      }
+      const body = cleaned.replace(/^[:.-]+\s*/, '').trim();
+      return 'The exceptions are ' + body;
+    }
+
     function buildCardAlacSections(card) {
       const stripBolds = (str) => sanitizeQuestionPrompt(String(str || '').replace(/\*\*/g, '').trim());
+      const topicLabel = stripBolds(card.baseTopic || card.topic || card.case_title || 'the governing rule');
+      const citationLabel = stripBolds(card.rule_citation || card.legal_subject || currentSubjectName || 'Philippine Law');
 
       let answerText = '';
       let legalBasisText = '';
@@ -5957,36 +5976,80 @@ function extractCardParagraphsForExport(c) {
 
       if (card.benchmark_alac) {
         const a = card.benchmark_alac;
-        answerText = stripBolds(a.p1_direct_answer || '');
-        legalBasisText = stripBolds(a.p2_legal_basis || '');
-        analysisText = stripBolds(a.p3_analysis || '');
-        conclusionText = stripBolds(a.p4_conclusion || '');
+        answerText = stripBolds(a.p1_direct_answer || '') || `${topicLabel} is governed by ${citationLabel}.`;
+        legalBasisText = stripBolds(a.p2_legal_basis || '') || `Governing authority: ${citationLabel}.`;
+        const excStatement = formatExceptionStatement(a.exceptions || '');
+        const rawAnalysis = stripBolds(a.p3_analysis || '') || `Applying ${citationLabel} to ${topicLabel}, the controlling legal standard governs the issue.`;
+        analysisText = `${rawAnalysis}\n${excStatement}`;
+        conclusionText = stripBolds(a.p4_conclusion || '') || `Therefore, under ${citationLabel}, ${answerText}`;
       } else if (card.benchmark_codal_breakdown) {
         const b = card.benchmark_codal_breakdown;
-        answerText = stripBolds(b.operative_rule_summary || card.codal_provision_text || '');
-        legalBasisText = stripBolds([card.rule_citation || card.topic || '', b.elements_requisites || ''].filter(Boolean).join(' ? '));
-        analysisText = stripBolds([b.statutory_exceptions || '', b.jurisprudential_exceptions || ''].filter(Boolean).join('\n'));
-        conclusionText = stripBolds(b.application_ratio || '');
+        const ruleSummary = stripBolds(b.operative_rule_summary || card.codal_provision_text || '');
+        const reqs = stripBolds(b.elements_requisites || '');
+        const ratio = stripBolds(b.application_ratio || '');
+        const combinedExc = [stripBolds(b.statutory_exceptions || ''), stripBolds(b.jurisprudential_exceptions || '')].filter(Boolean).join(' ');
+        const excStatement = formatExceptionStatement(combinedExc);
+
+        answerText = ruleSummary || `Under ${citationLabel}, ${topicLabel} applies according to its express terms.`;
+        legalBasisText = reqs
+          ? `${citationLabel} sets forth the governing rule on ${topicLabel} and requires the following elements: ${reqs}`
+          : `${citationLabel} governs ${topicLabel}.`;
+
+        const analysisParts = [];
+        if (ratio) analysisParts.push(ratio);
+        else if (reqs) analysisParts.push(`Evaluating each requisite under ${citationLabel} determines whether ${topicLabel} is established.`);
+        analysisParts.push(excStatement);
+        analysisText = analysisParts.join('\n');
+
+        conclusionText = ratio
+          ? `Accordingly, ${ratio}`
+          : `Accordingly, ${answerText}`;
       } else if (card.benchmark_fir) {
         const f = card.benchmark_fir;
-        answerText = stripBolds(f.ruling || '');
-        legalBasisText = stripBolds([card.rule_citation || card.topic || '', f.ratio_doctrine || ''].filter(Boolean).join(' ? '));
-        analysisText = stripBolds([f.facts || '', f.issue || ''].filter(Boolean).join('\n'));
-        conclusionText = stripBolds(f.ratio_doctrine || f.ruling || '');
+        const ruling = stripBolds(f.ruling || '');
+        const doctrine = stripBolds(f.ratio_doctrine || '');
+        const facts = stripBolds(f.facts || '');
+        const issue = stripBolds(f.issue || '');
+        const excStatement = formatExceptionStatement(f.exceptions || '');
+
+        answerText = ruling || doctrine || `In ${topicLabel}, the Supreme Court resolved the issue under ${citationLabel}.`;
+        legalBasisText = doctrine
+          ? `The controlling doctrine in ${topicLabel} (${citationLabel}) holds that: ${doctrine}`
+          : `The ruling in ${topicLabel} is anchored on ${citationLabel}.`;
+
+        const analysisParts = [];
+        if (facts && issue) {
+          analysisParts.push(`Given the operative facts (${facts}) and the issue of ${issue.replace(/^whether\s+/i, '')}, the Court analyzed how the rule applies to the parties' conduct.`);
+        } else if (facts) {
+          analysisParts.push(`Applying the governing doctrine to the operative facts (${facts}) resolves the controversy.`);
+        }
+        analysisParts.push(excStatement);
+        analysisText = analysisParts.join('\n');
+
+        conclusionText = doctrine
+          ? `Consequently, ${doctrine}`
+          : `Consequently, ${answerText}`;
       } else if (card.benchmark_comparative) {
         const comp = card.benchmark_comparative;
-        answerText = stripBolds(comp.comparative_synthesis || '');
-        legalBasisText = stripBolds(card.rule_citation || card.topic || '');
-        analysisText = stripBolds([comp.case_a_summary || '', comp.case_b_summary || ''].filter(Boolean).join('\n'));
-        conclusionText = stripBolds(comp.comparative_synthesis || '');
-      }
+        const synth = stripBolds(comp.comparative_synthesis || '');
+        const caseA = stripBolds(comp.case_a_summary || '');
+        const caseB = stripBolds(comp.case_b_summary || '');
+        const excStatement = formatExceptionStatement(comp.exceptions || '');
 
-      if (!answerText && !legalBasisText && !analysisText && !conclusionText) {
+        answerText = synth || `Both precedents are harmonized under ${citationLabel}.`;
+        legalBasisText = `The comparative analysis of ${topicLabel} is governed by ${citationLabel}.`;
+        const compDetail = [caseA, caseB, synth].filter(Boolean).join('\n');
+        analysisText = [compDetail, excStatement].filter(Boolean).join('\n');
+        conclusionText = synth
+          ? `Therefore, ${synth}`
+          : `Therefore, ${answerText}`;
+      } else {
         const fallback = stripBolds(card.answer || card.model_answer || card.explanation || '');
-        answerText = fallback;
-        legalBasisText = stripBolds(card.rule_citation || card.topic || '');
-        analysisText = fallback;
-        conclusionText = fallback;
+        const excStatement = formatExceptionStatement(card.exceptions || '');
+        answerText = fallback || `${topicLabel} is governed by ${citationLabel}.`;
+        legalBasisText = `Governing authority: ${citationLabel}.`;
+        analysisText = [fallback, excStatement].filter(Boolean).join('\n');
+        conclusionText = `Therefore, ${answerText}`;
       }
 
       return [
@@ -5996,7 +6059,6 @@ function extractCardParagraphsForExport(c) {
         { label: 'Conclusion', items: splitHangingItems(conclusionText) }
       ].filter(sec => sec.items.length > 0);
     }
-
     async function exportDeckAsMarkdownStudySheet(deckId) {
       const deck = await dbGet('decks', deckId);
       if (!deck || !deck.cards || deck.cards.length === 0) return;
