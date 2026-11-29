@@ -232,11 +232,11 @@
         <!-- INSTANT_CRAM MCQ option buttons (right panel) -->
         <div id="mcqOptionsPanel" class="hidden mt-4 border-t border-slate-800 pt-4">
           <h3 class="text-xs font-mono uppercase tracking-wider text-slate-400 font-bold mb-2">Instant Cram MCQ (0 ms)</h3>
-          <div class="flex flex-col sm:flex-row gap-2 text-sm">
-            <button onclick="selectMcqOption('a')" id="mcqBtnA" class="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition font-mono whitespace-normal">a. <span id="mcqLabelA"></span></button>
-            <button onclick="selectMcqOption('b')" id="mcqBtnB" class="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition font-mono whitespace-normal">b. <span id="mcqLabelB"></span></button>
-            <button onclick="selectMcqOption('c')" id="mcqBtnC" class="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition font-mono whitespace-normal">c. <span id="mcqLabelC"></span></button>
-            <button onclick="selectMcqOption('d')" id="mcqBtnD" class="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition font-mono whitespace-normal">d. <span id="mcqLabelD"></span></button>
+          <div class="flex flex-col gap-2.5 text-sm">
+            <button onclick="selectMcqOption('a')" id="mcqBtnA" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-left text-slate-200 hover:bg-slate-800 transition font-sans text-xs sm:text-sm leading-relaxed whitespace-normal break-words">a. <span id="mcqLabelA"></span></button>
+            <button onclick="selectMcqOption('b')" id="mcqBtnB" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-left text-slate-200 hover:bg-slate-800 transition font-sans text-xs sm:text-sm leading-relaxed whitespace-normal break-words">b. <span id="mcqLabelB"></span></button>
+            <button onclick="selectMcqOption('c')" id="mcqBtnC" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-left text-slate-200 hover:bg-slate-800 transition font-sans text-xs sm:text-sm leading-relaxed whitespace-normal break-words">c. <span id="mcqLabelC"></span></button>
+            <button onclick="selectMcqOption('d')" id="mcqBtnD" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-left text-slate-200 hover:bg-slate-800 transition font-sans text-xs sm:text-sm leading-relaxed whitespace-normal break-words">d. <span id="mcqLabelD"></span></button>
           </div>
           <p id="mcqFeedback" class="mt-2 text-sm font-mono text-slate-300"></p>
         </div>
@@ -4989,20 +4989,6 @@ In benchmark_alac:
     window.ensureCardMcqs = async function ensureCardMcqs(card, deckPool = []) {
   if (!card || typeof card !== 'object') return { card, upgraded: false };
 
-  const isMangled = (str) => /\b(?:Revi ed|exi tence|hi tory|tate|witne )\b/i.test(String(str || ''));
-  const hasValidChoices =
-    card.mcq_choices &&
-    typeof card.mcq_choices.a === 'string' && card.mcq_choices.a.trim() && !isMangled(card.mcq_choices.a) &&
-    typeof card.mcq_choices.b === 'string' && card.mcq_choices.b.trim() && !isMangled(card.mcq_choices.b) &&
-    typeof card.mcq_choices.c === 'string' && card.mcq_choices.c.trim() && !isMangled(card.mcq_choices.c) &&
-    typeof card.mcq_choices.d === 'string' && card.mcq_choices.d.trim() && !isMangled(card.mcq_choices.d) &&
-    ['a', 'b', 'c', 'd'].includes(String(card.correct_choice || '').toLowerCase());
-
-  if (hasValidChoices) {
-    card.correct_choice = String(card.correct_choice).toLowerCase();
-    return { card, upgraded: false };
-  }
-
   const extractSummary = (c) => {
     if (!c) return '';
     const dimId = Number(c.dimensionId || c.forcedDimensionId || 0);
@@ -5033,27 +5019,65 @@ In benchmark_alac:
     if (!cleaned) return '';
     const sentences = cleaned.match(/[^.!?]+[.!?]+/g);
     const pick = sentences ? sentences.slice(0, 2).join(' ').trim() : cleaned;
-    return pick.length > 220 ? pick.slice(0, 217).trim() + '...' : pick;
+    return pick.length > 480 ? pick.slice(0, 477).trim() + '...' : pick;
   };
+
+  const tokenSim = (s1, s2) => {
+    const a = new Set(String(s1).toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(w => w.length > 3));
+    const b = new Set(String(s2).toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(w => w.length > 3));
+    if (!a.size || !b.size) return 0;
+    let inter = 0;
+    a.forEach(w => { if (b.has(w)) inter++; });
+    return inter / Math.min(a.size, b.size);
+  };
+
+  const isMangled = (str) => /\b(?:Revi ed|exi tence|hi tory|tate|witne )\b/i.test(String(str || ''));
+  const existingVals = card.mcq_choices ? [card.mcq_choices.a, card.mcq_choices.b, card.mcq_choices.c, card.mcq_choices.d] : [];
+  const hasDupeChoices = existingVals.length === 4 && (
+    tokenSim(existingVals[0], existingVals[1]) > 0.65 ||
+    tokenSim(existingVals[0], existingVals[2]) > 0.65 ||
+    tokenSim(existingVals[0], existingVals[3]) > 0.65 ||
+    tokenSim(existingVals[1], existingVals[2]) > 0.65 ||
+    tokenSim(existingVals[1], existingVals[3]) > 0.65 ||
+    tokenSim(existingVals[2], existingVals[3]) > 0.65
+  );
+
+  const hasValidChoices =
+    existingVals.length === 4 &&
+    existingVals.every(v => typeof v === 'string' && v.trim().length > 0 && !isMangled(v)) &&
+    !hasDupeChoices &&
+    ['a', 'b', 'c', 'd'].includes(String(card.correct_choice || '').toLowerCase());
+
+  if (hasValidChoices) {
+    card.correct_choice = String(card.correct_choice).toLowerCase();
+    return { card, upgraded: false };
+  }
 
   const correct = extractSummary(card);
   if (!correct) return { card, upgraded: false };
 
-  const activePool = Array.isArray(deckPool) && deckPool.length > 1
-    ? deckPool
-    : (Array.isArray(state?.activeAgenda) ? state.activeAgenda : []);
+  // Gather candidate cards across active deck, active session pool, AND all saved IndexedDB decks
+  let combinedPool = [
+    ...(Array.isArray(deckPool) ? deckPool : []),
+    ...(Array.isArray(state?.activeDeckCardsPool) ? state.activeDeckCardsPool : []),
+    ...(Array.isArray(state?.activeAgenda) ? state.activeAgenda : [])
+  ];
+  if (typeof dbGetAll === 'function' && db) {
+    try {
+      const savedDecks = await dbGetAll('decks');
+      for (const d of savedDecks) {
+        if (Array.isArray(d.cards)) combinedPool.push(...d.cards);
+      }
+    } catch (_) {}
+  }
 
-  const cardIdKey = card.id || (card.topic + '::' + (card.dimensionId || ''));
-  const others = activePool.filter(c => {
+  const cardIdKey = card.id || ((card.topic || '') + '::' + (card.dimensionId || ''));
+  const others = combinedPool.filter(c => {
     if (!c || c === card) return false;
-    const k = c.id || (c.topic + '::' + (c.dimensionId || ''));
+    const k = c.id || ((c.topic || '') + '::' + (c.dimensionId || ''));
     return k !== cardIdKey;
   });
 
-  const sameScope = others.filter(c => c.rule_citation === card.rule_citation || c.dimensionId === card.dimensionId);
-  const diffScope = others.filter(c => !sameScope.includes(c));
-
-  // Shuffle candidate pool so different cards don't reuse the exact same first 3 distractors
   const shuffle = (arr) => {
     const a = [...arr];
     for (let i = a.length - 1; i > 0; i--) {
@@ -5063,15 +5087,17 @@ In benchmark_alac:
     return a;
   };
 
-  const distractors = [];
-  const seen = new Set([correct.toLowerCase()]);
+  const sameScope = others.filter(c => c.rule_citation === card.rule_citation || c.dimensionId === card.dimensionId);
+  const diffScope = others.filter(c => !sameScope.includes(c));
+
+  const chosen = [correct];
+  const isDistinct = (candText) => chosen.every(existing => tokenSim(existing, candText) < 0.60 && existing.toLowerCase() !== candText.toLowerCase());
 
   for (const candidate of [...shuffle(sameScope), ...shuffle(diffScope)]) {
-    if (distractors.length >= 3) break;
+    if (chosen.length >= 4) break;
     const text = extractSummary(candidate);
-    if (text && !seen.has(text.toLowerCase())) {
-      seen.add(text.toLowerCase());
-      distractors.push(text);
+    if (text && isDistinct(text)) {
+      chosen.push(text);
     }
   }
 
@@ -5081,17 +5107,18 @@ In benchmark_alac:
     'The court has discretion to dispense with the requirement upon a showing of substantial compliance and absence of prejudice.',
     'Such declaration is inadmissible hearsay unless the declarant is unavailable and the statement was made ante litem motam.',
     'Secondary evidence is admissible without accounting for the original whenever the document is in the custody of a third party.',
-    'Parol evidence is admissible to vary a written contract even without putting any ambiguity or mistake in issue in a verified pleading.'
+    'Parol evidence is admissible to vary a written contract even without putting any ambiguity or mistake in issue in a verified pleading.',
+    'Judicial notice is discretionary and requires a mandatory hearing before judgment whenever the matter is decisive of a material issue.',
+    'An extrajudicial confession made by an accused is sufficient ground for conviction even without independent proof of corpus delicti.'
   ]);
   for (const fb of legalFallbacks) {
-    if (distractors.length >= 3) break;
-    if (!seen.has(fb.toLowerCase())) {
-      seen.add(fb.toLowerCase());
-      distractors.push(fb);
+    if (chosen.length >= 4) break;
+    if (isDistinct(fb)) {
+      chosen.push(fb);
     }
   }
 
-  const options = shuffle([correct, ...distractors.slice(0, 3)]);
+  const options = shuffle(chosen.slice(0, 4));
   const letters = ['a', 'b', 'c', 'd'];
   card.mcq_choices = {
     a: options[0],
