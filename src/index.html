@@ -2440,7 +2440,7 @@
 
     function sanitizeQuestionPrompt(text) {
       if (!text) return '';
-      return text
+      return stripMashedMarker(text)
         .replace(/\[\s*Active Recall Cloze Enhanced:[^\]]*\]/gi, '')
         .replace(/\(\s*Active Recall Cloze Enhanced:[^\)]*\)/gi, '')
         .replace(/\[\s*(?:Note|Instruction|Directive|Prompt Tag):[^\]]*\]/gi, '')
@@ -5765,7 +5765,7 @@ TASK: Grade the student's recitation strictly on the specific dimension asked in
 
             compiledCards.push({
               ...item,
-              question_text: pkg.question_text,
+              question_text: stripMashedMarker(pkg.question_text),
               benchmark_fir: pkg.benchmark_fir || null,
               benchmark_codal_breakdown: pkg.benchmark_codal_breakdown || null,
               benchmark_alac: pkg.benchmark_alac || null,
